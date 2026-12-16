@@ -45,6 +45,8 @@ class WhatsAppStatus(BaseModel):
     last_webhook_at: datetime | None = None
     last_processed_event_at: datetime | None = None
     pending_buffers: int = 0
+    processing_buffers: int = 0
+    failed_buffers: int = 0
     archive_filter_reliable: bool = False
     initial_history_status: str = "pending"
     disconnected_seconds: int | None = None
@@ -79,11 +81,14 @@ async def status_route(
         reminders = await session.scalar(select(func.count()).select_from(Reminder))
         calendar_actions = await session.scalar(select(func.count()).select_from(CalendarAction))
         morning_briefs = await session.scalar(select(func.count()).select_from(MorningBrief))
-        pending_buffers = await session.scalar(
-            select(func.count())
-            .select_from(WhatsAppConversationBuffer)
-            .where(WhatsAppConversationBuffer.status == WhatsAppBufferStatus.PENDING)
-        )
+        buffer_counts = {
+            state: total
+            for state, total in await session.execute(
+                select(WhatsAppConversationBuffer.status, func.count()).group_by(
+                    WhatsAppConversationBuffer.status
+                )
+            )
+        }
         whatsapp_state = (
             await session.scalars(
                 select(WhatsAppSessionState).order_by(WhatsAppSessionState.updated_at.desc())
@@ -132,7 +137,9 @@ async def status_route(
             last_processed_event_at=(
                 whatsapp_state.last_processed_event_at if whatsapp_state is not None else None
             ),
-            pending_buffers=pending_buffers or 0,
+            pending_buffers=buffer_counts.get(WhatsAppBufferStatus.PENDING, 0),
+            processing_buffers=buffer_counts.get(WhatsAppBufferStatus.PROCESSING, 0),
+            failed_buffers=buffer_counts.get(WhatsAppBufferStatus.FAILED, 0),
             archive_filter_reliable=(
                 whatsapp_state.archive_state_reliable if whatsapp_state is not None else False
             ),

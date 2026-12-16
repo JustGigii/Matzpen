@@ -122,6 +122,7 @@ class WhatsAppService:
         self._now = now
         self._read_client = read_client
         self._lock = asyncio.Lock()
+        self._flush_lock = asyncio.Lock()
         self._timezone = ZoneInfo(settings.timezone)
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._last_quota_notification_at: datetime | None = None
@@ -322,7 +323,9 @@ class WhatsAppService:
                         await session.scalars(
                             select(WhatsAppConversationBuffer).where(
                                 WhatsAppConversationBuffer.conversation_id == conversation.id,
-                                WhatsAppConversationBuffer.status == WhatsAppBufferStatus.PENDING,
+                                WhatsAppConversationBuffer.status.in_(
+                                    [WhatsAppBufferStatus.PENDING, WhatsAppBufferStatus.PROCESSING]
+                                ),
                             )
                         )
                     ).all()
@@ -385,27 +388,43 @@ class WhatsAppService:
             logger.exception("Immediate WhatsApp commitment processing failed")
 
     async def flush_due_buffers(self, at: datetime | None = None) -> int:
-        effective_at = require_aware(at or self._now())
-        async with self._lock, self._session_factory() as session:
-            buffers = list(
-                (
-                    await session.scalars(
-                        select(WhatsAppConversationBuffer).where(
-                            WhatsAppConversationBuffer.status.in_(
-                                [WhatsAppBufferStatus.PENDING, WhatsAppBufferStatus.PROCESSING]
-                            ),
-                            WhatsAppConversationBuffer.flush_at <= effective_at,
-                        )
+        # Only one consumer may claim work. Re-read the queue after another pass finishes.
+        async with self._flush_lock:
+            return await self._flush_ready(require_aware(at or self._now()))
+
+    async def _flush_ready(self, effective_at: datetime) -> int:
+        cutoff = effective_at - timedelta(hours=self._settings.whatsapp_auto_process_hours)
+        states = (WhatsAppBufferStatus.PENDING, WhatsAppBufferStatus.PROCESSING)
+        async with self._session_factory() as session:
+            # Old batches remain available for review. Never replay a historical backlog
+            # as new commitments when a provider recovers.
+            buffer_ids = list(
+                await session.scalars(
+                    select(WhatsAppConversationBuffer.id)
+                    .where(
+                        WhatsAppConversationBuffer.status.in_(states),
+                        (WhatsAppConversationBuffer.last_message_at >= cutoff)
+                        | (WhatsAppConversationBuffer.created_at >= cutoff),
+                        WhatsAppConversationBuffer.flush_at <= effective_at,
                     )
-                ).all()
+                    .order_by(
+                        WhatsAppConversationBuffer.urgent.desc(),
+                        WhatsAppConversationBuffer.flush_at,
+                        WhatsAppConversationBuffer.id,
+                    )
+                    .limit(8)
+                )
             )
-            buffer_ids = [buffer.id for buffer in buffers]
-            for buffer in buffers:
-                buffer.status = WhatsAppBufferStatus.PROCESSING
-            await session.commit()
 
         processed = 0
         for index, buffer_id in enumerate(buffer_ids):
+            # Recheck after earlier network calls. A new message can postpone this batch.
+            async with self._lock, self._session_factory() as session:
+                buffer = await session.get(WhatsAppConversationBuffer, buffer_id)
+                if buffer is None or buffer.status not in states or buffer.flush_at > effective_at:
+                    continue
+                buffer.status = WhatsAppBufferStatus.PROCESSING
+                await session.commit()
             try:
                 if await self._flush_buffer(buffer_id, effective_at):
                     processed += 1
@@ -413,19 +432,54 @@ class WhatsAppService:
                 retry_seconds = max(60, exc.retry_after_seconds or 60)
                 await self._reschedule_buffers(
                     buffer_ids[index:],
-                    effective_at + timedelta(seconds=retry_seconds),
+                    max(effective_at, self._now()) + timedelta(seconds=retry_seconds),
                     "llm_quota_retry_scheduled",
                 )
                 await self._notify_quota_if_due(exc, effective_at)
                 return processed
-            except Exception:
-                await self._reschedule_buffers(
-                    [buffer_id],
-                    effective_at + timedelta(seconds=60),
-                    "retry_scheduled",
+            except Exception as exc:
+                logger.warning("whatsapp_batch_failed", extra={"error_type": type(exc).__name__})
+                await self._record_buffer_failure(
+                    buffer_id, max(effective_at, self._now()), type(exc).__name__
                 )
-                raise
         return processed
+
+    async def _record_buffer_failure(
+        self, buffer_id: uuid.UUID, now: datetime, error_type: str
+    ) -> None:
+        async with self._lock, self._session_factory() as session:
+            buffer = await session.get(WhatsAppConversationBuffer, buffer_id)
+            if buffer is None or buffer.status != WhatsAppBufferStatus.PROCESSING:
+                return
+            delays = (60, 300, 1800)
+            previous = list(
+                await session.scalars(
+                    select(AuditLog.id)
+                    .where(
+                        AuditLog.target == str(buffer_id),
+                        AuditLog.action == "flush_conversation_buffer",
+                        AuditLog.result == "retry_scheduled",
+                    )
+                    .limit(len(delays))
+                )
+            )
+            if len(previous) == len(delays):
+                buffer.status = WhatsAppBufferStatus.FAILED
+                result = "retry_exhausted"
+            else:
+                # Keep the batch sealed. New messages need their own dedupe key.
+                buffer.flush_at = now + timedelta(seconds=delays[len(previous)])
+                result = "retry_scheduled"
+            session.add(
+                AuditLog(
+                    actor="whatsapp_service",
+                    action="flush_conversation_buffer",
+                    target=str(buffer_id),
+                    result=result,
+                    redacted_metadata={"error_type": error_type},
+                )
+            )
+            await session.commit()
 
     async def _reschedule_buffers(
         self,
@@ -433,13 +487,16 @@ class WhatsAppService:
         retry_at: datetime,
         result: str,
     ) -> None:
-        async with self._session_factory() as session:
+        async with self._lock, self._session_factory() as session:
             for buffer_id in buffer_ids:
                 retry_buffer = await session.get(WhatsAppConversationBuffer, buffer_id)
-                if retry_buffer is None:
+                if retry_buffer is None or retry_buffer.status not in {
+                    WhatsAppBufferStatus.PENDING,
+                    WhatsAppBufferStatus.PROCESSING,
+                }:
                     continue
                 retry_buffer.status = WhatsAppBufferStatus.PENDING
-                retry_buffer.flush_at = retry_at
+                retry_buffer.flush_at = max(retry_buffer.flush_at, retry_at)
                 session.add(
                     AuditLog(
                         actor="whatsapp_service",
@@ -478,10 +535,25 @@ class WhatsAppService:
                 buffer.status = WhatsAppBufferStatus.FAILED
                 await session.commit()
                 return False
+            if conversation.ignored or (
+                conversation.archived and self._settings.whatsapp_ignore_archived
+            ):
+                buffer.status = WhatsAppBufferStatus.CANCELLED
+                await session.commit()
+                return False
             event_ids = [uuid.UUID(value) for value in buffer.event_ids]
             events = list(
-                (await session.scalars(select(Event).where(Event.id.in_(event_ids)))).all()
+                (
+                    await session.scalars(
+                        select(Event).where(
+                            Event.id.in_(event_ids),
+                            Event.revoked_at.is_(None),
+                            Event.redacted_at.is_(None),
+                        )
+                    )
+                ).all()
             )
+            event_ids = [event.id for event in events]
             events.sort(key=lambda item: item.occurred_at)
             if not events:
                 buffer.status = WhatsAppBufferStatus.CANCELLED
@@ -500,11 +572,18 @@ class WhatsAppService:
         async with self._session_factory() as session:
             stored_buffer = await session.get(WhatsAppConversationBuffer, buffer_id)
             conversation = await session.get(WhatsAppConversation, conversation.id)
-            if stored_buffer is None or conversation is None:
+            if (
+                stored_buffer is None
+                or conversation is None
+                or stored_buffer.status != WhatsAppBufferStatus.PROCESSING
+            ):
                 return False
             stored_buffer.status = WhatsAppBufferStatus.PROCESSED
             stored_buffer.processed_at = effective_at
-            conversation.processing_watermark = max(event.occurred_at for event in events)
+            latest = max(event.occurred_at for event in events)
+            conversation.processing_watermark = max(
+                conversation.processing_watermark or latest, latest
+            )
             for event_id in event_ids:
                 event = await session.get(Event, event_id)
                 if event is not None:
@@ -612,6 +691,11 @@ class WhatsAppService:
         result = await self._intake.ingest(normalized)
         if result.created:
             await self._record_derived_person_context(conversation, events, result)
+        else:
+            async with self._session_factory() as session:
+                batch = await session.get(Event, uuid.UUID(result.event_id))
+                if batch is None or batch.processing_status != ProcessingStatus.PROCESSED:
+                    raise RuntimeError("Previous batch did not finish")
         return result
 
     async def _extract_event_media(self, session_id: str, event: Event) -> str | None:
@@ -1040,11 +1124,14 @@ class WhatsAppService:
         *,
         urgent: bool = False,
     ) -> WhatsAppConversationBuffer:
+        cutoff = received_at - timedelta(hours=self._settings.whatsapp_auto_process_hours)
         buffer = (
             await session.scalars(
                 select(WhatsAppConversationBuffer).where(
                     WhatsAppConversationBuffer.conversation_id == conversation.id,
                     WhatsAppConversationBuffer.status == WhatsAppBufferStatus.PENDING,
+                    (WhatsAppConversationBuffer.last_message_at >= cutoff)
+                    | (WhatsAppConversationBuffer.created_at >= cutoff),
                 )
             )
         ).first()
@@ -1056,6 +1143,7 @@ class WhatsAppService:
         if buffer is None:
             buffer = WhatsAppConversationBuffer(
                 conversation_id=conversation.id,
+                created_at=received_at,
                 first_message_at=event.occurred_at,
                 last_message_at=event.occurred_at,
                 flush_at=flush_at,
@@ -1088,10 +1176,13 @@ class WhatsAppService:
             "not_locally_relevant",
         }:
             return False
+        cutoff = self._now() - timedelta(hours=self._settings.whatsapp_auto_process_hours)
         pending_buffer = await session.scalar(
             select(WhatsAppConversationBuffer.id).where(
                 WhatsAppConversationBuffer.conversation_id == conversation.id,
                 WhatsAppConversationBuffer.status == WhatsAppBufferStatus.PENDING,
+                (WhatsAppConversationBuffer.last_message_at >= cutoff)
+                | (WhatsAppConversationBuffer.created_at >= cutoff),
             )
         )
         return pending_buffer is not None
@@ -1239,7 +1330,9 @@ class WhatsAppService:
             (
                 await session.scalars(
                     select(WhatsAppConversationBuffer).where(
-                        WhatsAppConversationBuffer.status == WhatsAppBufferStatus.PENDING
+                        WhatsAppConversationBuffer.status.in_(
+                            [WhatsAppBufferStatus.PENDING, WhatsAppBufferStatus.PROCESSING]
+                        )
                     )
                 )
             ).all()

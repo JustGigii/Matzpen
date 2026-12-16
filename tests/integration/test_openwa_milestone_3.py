@@ -1194,3 +1194,74 @@ async def test_unknown_calls_are_stored_without_interrupting(tmp_path: Path) -> 
             )
         assert len(app.state.notifier.notifications) == 1
         assert "דניאל" in app.state.notifier.notifications[0].text
+
+
+async def test_poison_batch_does_not_starve_new_messages_or_retry_forever(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    start = datetime(2026, 8, 1, 9, tzinfo=UTC)
+    clock = MutableClock(start)
+    app = build_app(
+        tmp_path / "queue.db", clock, results=[ExtractionResult(language="he", items=[])]
+    )
+    async with app_client(app) as client:
+        first = await signed_post(
+            client, make_payload("first", "תשלח לי מחר את הקובץ", chat_id="first")
+        )
+        clock.value += timedelta(seconds=10)
+        await signed_post(client, make_payload("second", "תשלח לי מחר את הקובץ", chat_id="second"))
+        clock.value += timedelta(minutes=3)
+        service = cast(WhatsAppService, app.state.whatsapp_service)
+        original = service._flush_buffer
+        attempts = []
+
+        async def fail_first(buffer_id, at):
+            if str(buffer_id) == first.json()["buffer_id"]:
+                attempts.append(at)
+                raise ValueError("bad attachment")
+            return await original(buffer_id, at)
+
+        with patch.object(service, "_flush_buffer", side_effect=fail_first):
+            assert await service.flush_due_buffers() == 1
+            assert await service.flush_due_buffers() == 0
+            for delay in [60, 300, 1800, 3600]:
+                clock.value += timedelta(seconds=delay)
+                assert await service.flush_due_buffers() == 0
+        assert len(attempts) == 4
+        status = (await client.get("/api/status")).json()["whatsapp"]
+        assert status["failed_buffers"] == 1 and status["processing_buffers"] == 0
+        async with app.state.session_factory() as session:
+            states = list(await session.scalars(select(WhatsAppConversationBuffer.status)))
+            assert states.count(WhatsAppBufferStatus.PROCESSED) == 1
+
+
+async def test_old_queue_stays_untouched_and_new_input_gets_a_new_batch(tmp_path: Path) -> None:
+    clock = MutableClock(datetime(2026, 8, 1, 9, tzinfo=UTC))
+    app = build_app(tmp_path / "old.db", clock)
+    async with app_client(app) as client:
+        old = await signed_post(client, make_payload("old", "תשלח לי מחר את הקובץ"))
+        clock.value += timedelta(days=3)
+        service = cast(WhatsAppService, app.state.whatsapp_service)
+        assert await service.flush_due_buffers() == 0
+        new = await signed_post(
+            client, make_payload("new", "תשלח לי מחר את הקובץ", timestamp=clock.value.isoformat())
+        )
+        assert old.json()["buffer_id"] != new.json()["buffer_id"]
+        assert not app.state.llm_provider.requests
+
+
+async def test_simultaneous_flushes_do_not_process_twice(tmp_path: Path) -> None:
+    import asyncio
+
+    clock = MutableClock(datetime(2026, 8, 1, 9, tzinfo=UTC))
+    app = build_app(
+        tmp_path / "race.db", clock, results=[ExtractionResult(language="he", items=[])]
+    )
+    async with app_client(app) as client:
+        await signed_post(client, make_payload("race", "תשלח לי מחר את הקובץ"))
+        clock.value += timedelta(minutes=3)
+        service = cast(WhatsAppService, app.state.whatsapp_service)
+        assert (
+            sum(await asyncio.gather(service.flush_due_buffers(), service.flush_due_buffers())) == 1
+        )
+        assert len(app.state.llm_provider.requests) == 1
