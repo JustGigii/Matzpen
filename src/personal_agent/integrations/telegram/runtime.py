@@ -17,6 +17,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    ReplyKeyboardMarkup,
     Update,
 )
 from telegram.error import TelegramError
@@ -85,6 +86,13 @@ if TYPE_CHECKING:
 
 SpokenIntent = Literal[
     "today",
+    "tomorrow",
+    "week",
+    "urgent",
+    "home",
+    "shopping",
+    "groups",
+    "memory",
     "calendar",
     "tasks",
     "commitments",
@@ -112,11 +120,40 @@ class SpokenItemResolution:
     all_open: bool = False
     older_months: int | None = None
     needs_month_count: bool = False
+    done_range: tuple[int, int] | None = None
+    ambiguous: bool = False
+
+
+def _new_request(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:תזכיר|תזכירי|הזכר|תזכורת|להזכיר|תוסיף|הוסף|תיצור|צור|תקבע|קבע|"
+            r"תכניס|תרשום|תכתוב|לקבוע|תעדכן|תזמן|תשמור)\b",
+            text,
+        )
+    )
 
 
 def classify_item_resolution(text: str) -> SpokenItemResolution | None:
     """Recognize a request about existing items; context determines the bounded scope."""
     normalized = " ".join(text.casefold().split()).strip("?!., ")
+    if _new_request(normalized):
+        return None
+    if re.search(
+        r"\b(?:לא|טרם|עוד לא)\s+(?:השלמתי|טופל|טופלה|בוצעה|גמרתי|סיימנו|סגור|"
+        r"צריך לבטל|צריך למחוק)\b",
+        normalized,
+    ):
+        return None
+    if re.fullmatch(r"(?:היי[ ,]+)?(?:ביצעתי|בצעתי|סיימתי|עשיתי) (?:את )?הכ[ו]?ל", normalized):
+        return SpokenItemResolution(action="done", all_open=True)
+    span = re.fullmatch(
+        r"(?:סיימתי\s+(?:את\s+)?)?(?:ה?משימות|משחמות|פריטים)?\s*"
+        r"([1-9]\d{0,3})\s*(?:עד|-|–)\s*([1-9]\d{0,3})(?:\s+סיימתי)?",
+        normalized,
+    )
+    if span and "סיימתי" in normalized:
+        return SpokenItemResolution(action="done", done_range=(int(span[1]), int(span[2])))
     if re.search(
         r"\b(?:אל\s+(?:תמחק|תמחוק|תבטל|תסיר|תעיף|תוריד|תסגור)|"
         r"לא\s+(?:למחוק|לבטל|להסיר|להעיף|להוריד|סיימתי|עשיתי|בוצע))\b",
@@ -133,7 +170,7 @@ def classify_item_resolution(text: str) -> SpokenItemResolution | None:
     ):
         return SpokenItemResolution(action="cancel", all_open=True)
     cancel_match = re.search(
-        r"\b(?:תמחק|תמחוק|מחק|למחוק|תבטל|בטל|תסיר|הסר|תעיף|עיף|תוריד|הורד|"
+        r"\b(?:תמחק|תמחוק|מחק|למחוק|לבטל|תבטל|בטל|תסיר|הסר|תעיף|עיף|תוריד|הורד|"
         r"לא\s+רלוונטי(?:ת|ים|ות)?|לא\s+צריך|עזוב|תוותר|וותר)\b",
         normalized,
     )
@@ -149,11 +186,15 @@ def classify_item_resolution(text: str) -> SpokenItemResolution | None:
         item_kind = "task"
     elif re.search(r"\bהתחייב\w*", normalized):
         item_kind = "commitment"
+    if re.fullmatch(r"(?:זה |זאת )?לא רלוונטי[ת]?", normalized):
+        return SpokenItemResolution(action="cancel")
+    if re.fullmatch(r"(?:טוב[ ,]+)?(?:הם|הן|כולם|כולן) לא רלוונטי(?:ים|ות)", normalized):
+        return SpokenItemResolution(action="cancel", ambiguous=True)
     if action == "cancel" and re.fullmatch(
         r"(?:(?:תמחק|תמחוק|מחק|תבטל|בטל|תסיר|הסר|תעיף|עיף|תוריד|הורד)\s+"
         r"(?:לי\s+)?(?:את\s+)?(?:הכל|הכול|כולם|כולן|אותם|אותן|"
         r"כל\s+(?:ה)?(?:משימות|התחייבויות|הפריטים))|"
-        r"(?:(?:זה|כל\s+זה|הכל|הכול|כולם|כולן|הם|הן)\s+)?"
+        r"(?:כל\s+זה|הכל|הכול|כולם|כולן|הם|הן)\s+"
         r"לא\s+רלוונטי(?:ת|ים|ות)?)(?:\s+(?:לי|בבקשה))?",
         normalized,
     ):
@@ -173,6 +214,8 @@ def classify_item_resolution(text: str) -> SpokenItemResolution | None:
             older_months=int(count_match.group(1)) if count_match else None,
             needs_month_count=count_match is None,
         )
+    if re.search(r"\b(?:חוץ|מלבד|אולי|למעט|אם|האם|למה|איך|אפשר|בלי)\b", normalized):
+        return SpokenItemResolution(action=action, ambiguous=True)
     if action == "done" and re.fullmatch(
         r"(?:סגור|סיימתי|סיימנו|השלמתי|גמרתי)(?:\s+את)?\s+(?:הכל|הכול|כולם|כולן|כל\s+(?:ה)?(?:משימות|התחייבויות))(?:\s+סיימתי)?",
         normalized,
@@ -201,18 +244,22 @@ def classify_item_resolution(text: str) -> SpokenItemResolution | None:
         "העשירי": 10,
         "העשירית": 10,
     }
-    for word, ordinal in ordinal_words.items():
-        if word in normalized.split():
-            return SpokenItemResolution(action=action, ordinal=ordinal, item_kind=item_kind)
     action_words = (
         r"סיימתי|סיימנו|השלמתי|גמרתי|בוצע|בוצעה|עשיתי|טופל|טופלה|סגור|"
         r"תמחק|תמחוק|מחק|תבטל|בטל|תסיר|הסר|תעיף|עיף|תוריד|הורד|"
         r"לא\s+רלוונטי(?:ת|ים|ות)?"
     )
     item_word = r"(?:ה?משימה|ה?התחייבות|ה?פריט)"
+    for word, ordinal in ordinal_words.items():
+        if re.fullmatch(
+            rf"(?:(?:{action_words})\s+(?:לי\s+)?(?:את\s+)?(?:{item_word}\s+)?{word}"
+            rf"|(?:{item_word}\s+)?{word}\s+(?:{action_words}))(?:\s+בבקשה)?",
+            normalized,
+        ):
+            return SpokenItemResolution(action=action, ordinal=ordinal, item_kind=item_kind)
     numeric = re.fullmatch(
-        rf"(?:(?:{action_words})\s+(?:לי\s+)?(?:את\s+)?(?:{item_word}\s+)?([1-9]\d*)"
-        rf"|(?:{item_word}\s+)?([1-9]\d*)\s+(?:{action_words}))(?:\s+בבקשה)?",
+        rf"(?:(?:{action_words})\s+(?:לי\s+)?(?:את\s+)?(?:{item_word}\s+)?([1-9]\d{{0,5}})"
+        rf"|(?:{item_word}\s+)?([1-9]\d{{0,5}})[.)]?\s+(?:{action_words}|לבטל))(?:\s+בבקשה)?",
         normalized,
     )
     if numeric is not None:
@@ -245,7 +292,39 @@ def classify_item_resolution(text: str) -> SpokenItemResolution | None:
 def classify_spoken_intent(text: str) -> SpokenIntent | None:
     """Recognize small, safe Hebrew questions without sending them to the extraction model."""
     normalized = " ".join(text.casefold().split()).strip("?!., ")
+    if _new_request(normalized):
+        return None
     phrases: tuple[tuple[SpokenIntent, tuple[str, ...]], ...] = (
+        (
+            "home",
+            ("בית", "בבית", "משימות לבית", "מה יש בבית", "מה צריך לעשות בבית", "מה יש לי בבית"),
+        ),
+        ("shopping", ("קניות", "רשימת קניות", "מה לקנות", "מה צריך לקנות", "מה חסר לקנות")),
+        ("tomorrow", ("מחר", "מה יש מחר", "מה יש לי מחר", "מה מתוכנן למחר")),
+        ("week", ("השבוע", "מה יש השבוע", "מה יש לי השבוע", "מה יש השובע", "מה שי לי השבוע")),
+        ("urgent", ("דחוף", "מה הכי דחוף", "מה דחוף", "מה הכי קריטי", "מה הכי קיריטי", "מה קודם")),
+        ("groups", ("קבוצות", "איזה קבוצות", "אילו קבוצות")),
+        ("memory", ("מה אתה יודע עלי", "מה אתה יודע עליי", "מה אתה ידוע עלי", "זיכרון")),
+        ("tasks", ("משימות", "המשימות שלי", "איזה משיומית יש לי")),
+        ("today", ("היום", "נה יש היום", "מה יש להיום", "מה יש לי להיום")),
+        ("overview", ("מה יש", "אז מה יש", "מה אני צריך לבצע", "מה נשאר לי", "הכול")),
+        (
+            "commitments",
+            (
+                "התחייבות",
+                "התחייבויות",
+                "התחייביות",
+                "מה התחייבות שלי",
+                "מה התחייביות שלי",
+                "מה התחיוביות שלי",
+                "מה התחייבןיות שלי",
+                "מה ההתחייבויות שלי",
+                "מה התחייבויות שלי",
+            ),
+        ),
+        ("pending_approvals", ("אישורים", "מה הבקשות", "מה ממתין לאישןר", "מה לאשר")),
+        ("pending_clarifications", ("הבהרות", "מה צריך הבהרה", "מה לא ברור")),
+        ("status", ("מה מצב",)),
         (
             "pending_clarifications",
             (
@@ -317,7 +396,7 @@ def classify_spoken_intent(text: str) -> SpokenIntent | None:
         ),
         ("commitments", ("מה ההתחייבויות", "מה פתוח", "מה הבטחתי", "מה נשאר")),
         ("status", ("מה המצב", "מה הסטטוס", "סטטוס")),
-        ("help", ("עזרה", "מה אתה יכול לעשות", "מה אפשר לשאול")),
+        ("help", ("עזרה", "תפריט", "מה אתה יכול לעשות", "מה אפשר לשאול")),
     )
     for intent, candidates in phrases:
         if normalized in candidates:
@@ -381,7 +460,7 @@ class TelegramRuntime:
         self._application.add_handler(CommandHandler("status", self._status_command))
         self._application.add_handler(CommandHandler("today", self._today_command))
         self._application.add_handler(CommandHandler("calendar", self._calendar_command))
-        self._application.add_handler(CommandHandler("tasks", self._tasks_command))
+        self._application.add_handler(CommandHandler(["task", "tasks"], self._tasks_command))
         self._application.add_handler(CommandHandler("commitments", self._commitments_command))
         self._application.add_handler(CommandHandler("memory", self._memory_command))
         self._application.add_handler(CommandHandler("pause", self._pause_command))
@@ -463,6 +542,10 @@ class TelegramRuntime:
                 reply_markup=keyboard if index == len(chunks) - 1 else None,
             )
         return str(message.message_id)
+
+    async def send_brief(self, text: str, visible_ids: list[uuid.UUID]) -> None:
+        await self.send_text(text)
+        await self._save_visible_items(str(self._primary_user_id), "mixed", visible_ids, text)
 
     async def pending_internal_action(
         self, approval_id: str, summary: str, execute_after: datetime
@@ -685,9 +768,7 @@ class TelegramRuntime:
             await self._deny(update)
             return
         if update.message is not None:
-            await update.message.reply_text(
-                "הסוכן מחובר. שלח טקסט לניתוח או השתמש ב־/help להצגת הפקודות."
-            )
+            await update.message.reply_text(self._help_text(), reply_markup=self._shortcuts())
 
     async def _status_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
@@ -729,6 +810,7 @@ class TelegramRuntime:
             return
         brief = await self._morning_brief_service.trigger("telegram_today", force=True, send=False)
         await update.message.reply_text(brief.content)
+        await self._remember_visible_items(update, "mixed", brief.visible_ids, brief.content)
 
     async def _tasks_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
@@ -872,6 +954,9 @@ class TelegramRuntime:
 
     async def _memory_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
+        await self._render_memory(update)
+
+    async def _render_memory(self, update: Update) -> None:
         if not self._authorized(update):
             await self._deny(update)
             return
@@ -995,7 +1080,7 @@ class TelegramRuntime:
                 else:
                     await message.reply_text(chunk, reply_markup=keyboard)
 
-    async def _render_open_overview(self, update: Update) -> None:
+    async def _render_open_overview(self, update: Update, view: SpokenIntent = "overview") -> None:
         if not self._authorized(update):
             await self._deny(update)
             return
@@ -1032,7 +1117,39 @@ class TelegramRuntime:
                 str(item.id),
             ),
         )
-        lines = [f"📋 כל המשימות וההתחייבויות הפתוחות ({len(items)})", "━━━━━━━━━━━━"]
+        now = utc_now().astimezone(self._timezone)
+        tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        start, end = now, now + timedelta(days=7)
+        heading = "כל המשימות וההתחייבויות הפתוחות"
+        if view in {"home", "shopping"}:
+            heading = "קניות" if view == "shopping" else "משימות לבית"
+            keywords = r"לקנות|לרכוש|קניות|בסופר|לסופר|מכולת|מצרכים"
+            if view == "home":
+                keywords += (
+                    r"|בבית|לבית|הבית|דירה|ארנונה|חשמל|כביסה|לכבס|לנקות|ניקיון|לשטוף"
+                    r"|מדיח|לסדר|אשפה|זבל|להשקות|אינסטלטור|שכירות|ועד בית|לשלם מים"
+                )
+            items = [
+                item
+                for item in items
+                if re.search(
+                    rf"\b(?:{keywords})\b", item.title if isinstance(item, Task) else item.summary
+                )
+            ]
+        elif view in {"week", "tomorrow"}:
+            if view == "tomorrow":
+                start, end = tomorrow, tomorrow + timedelta(days=1)
+            heading = "מחר" if view == "tomorrow" else "שבעת הימים הקרובים"
+            items = [item for item in items if item.due_at and start <= item.due_at < end]
+        elif view == "urgent":
+            heading = "לפי מועד · עד שלושה פריטים"
+            dated = [item for item in items if item.due_at is not None]
+            items = (
+                [item for item in dated if item.due_at and now <= item.due_at < tomorrow]
+                + [item for item in reversed(dated) if item.due_at and item.due_at < now]
+                + [item for item in dated if item.due_at and item.due_at >= tomorrow]
+            )[:3]
+        lines = [f"📋 {heading} ({len(items)})", "━━━━━━━━━━━━"]
         rows = []
         for index, item in enumerate(items, 1):
             title = item.title if isinstance(item, Task) else item.summary
@@ -1053,16 +1170,21 @@ class TelegramRuntime:
                     InlineKeyboardButton(f"🗓️ {index}", callback_data=f"calendarize:{item.id}")
                 )
             rows.append(row)
-        lines.append(
-            "אפשר לכתוב מספר פריט, למשל „סיימתי את 12”." if items else "✨ אין פריטים פתוחים."
-        )
+        lines.append("אפשר לכתוב „סיימתי את 1”." if items else "✨ אין פריטים פתוחים.")
         calendar = getattr(self, "_calendar_service", None)
-        if calendar is None:
-            lines.append("📅 היומן אינו מחובר; הרשימה כוללת את כל הפריטים השמורים במערכת.")
+        if view in {"home", "shopping", "urgent"}:
+            lines.append("לכל הפריטים כתוב ״הכל״.")
+        elif calendar is None:
+            lines.append("📅 היומן אינו מחובר. מוצגים פריטים מהעוזר בלבד.")
         else:
             try:
                 events = await calendar.list_upcoming(days=7)
-                lines.append("📅 אירועי היומן ב־7 הימים הקרובים:")
+                events = [event for event in events if start <= event.start < end]
+                lines.append(
+                    "📅 אירועי היומן למחר"
+                    if view == "tomorrow"
+                    else "📅 אירועי היומן ב־7 הימים הקרובים:"
+                )
                 lines.extend(
                     f"• {event.summary} — {event.start.astimezone(self._timezone):%d.%m.%Y %H:%M}"
                     for event in events
@@ -1088,6 +1210,15 @@ class TelegramRuntime:
         chat = getattr(update, "effective_chat", None)
         if chat is None:
             return
+        await self._save_visible_items(str(chat.id), kind, item_ids, content)
+
+    async def _save_visible_items(
+        self,
+        chat_id: str,
+        kind: Literal["task", "commitment", "mixed"],
+        item_ids: list[uuid.UUID],
+        content: str,
+    ) -> None:
         reply_id = uuid.uuid4()
         now = utc_now()
         async with self._session_factory() as session:
@@ -1101,7 +1232,7 @@ class TelegramRuntime:
                     occurred_at=now,
                     received_at=now,
                     actor_external_id="personal-agent",
-                    conversation_external_id=str(chat.id),
+                    conversation_external_id=chat_id,
                     content_text=content,
                     payload_json={
                         "visible_item_kind": kind,
@@ -1138,10 +1269,13 @@ class TelegramRuntime:
             await self._deny(update)
             return
         if update.message is not None:
-            await update.message.reply_text(self._help_text())
+            await update.message.reply_text(self._help_text(), reply_markup=self._shortcuts())
 
     async def _groups_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
+        await self._render_groups(update)
+
+    async def _render_groups(self, update: Update) -> None:
         if not self._authorized(update):
             await self._deny(update)
             return
@@ -1615,7 +1749,7 @@ class TelegramRuntime:
                 else "⌨️ כתיבת שעה ידנית\n"
                 "━━━━━━━━━━━━\n"
                 "כתוב שעה בתגובה להודעה הזאת.\n"
-                "דוגמאות: 19:30, מחר 08:15, 04.08 17:45"
+                "למשל 19:30 או מחר בשלוש בצהריים"
             ),
             reply_markup=ForceReply(
                 selective=True,
@@ -1695,12 +1829,20 @@ class TelegramRuntime:
             return True
 
         try:
-            selected = self._parse_manual_datetime(message.text, base_date, utc_now())
+            reference = utc_now()
+            selected = self._parse_manual_datetime(message.text, base_date, reference)
+            if selected <= reference:
+                raise ValueError("Time already passed")
         except ValueError:
-            await message.reply_text(
-                "לא הצלחתי להבין את השעה. כתוב למשל `19:30`, `מחר 08:15` או `04.08 17:45`.",
-                parse_mode="Markdown",
+            retry = await message.reply_text(
+                "צריך שעה עתידית. נסה שוב, למשל מחר בשלוש בצהריים.",
+                reply_markup=ForceReply(selective=True, input_field_placeholder="מחר 15:00"),
             )
+            async with self._session_factory() as session:
+                pending = await session.get(Event, prompt_record_id)
+                if pending is not None and pending.processing_status == ProcessingStatus.PENDING:
+                    pending.external_id = str(retry.message_id)
+                    await session.commit()
             return True
 
         handled = False
@@ -1869,8 +2011,44 @@ class TelegramRuntime:
                 selected = selected.replace(year=year + 1)
             return selected
 
+        text = re.sub(r"^(?:(היום|מחר|מחרתיים) )?(?:בשעה |ב[-־]?\s*)", r"\1 ", text).strip()
+        spoken = re.fullmatch(
+            r"(?:(היום|מחר|מחרתיים) )?(.+?)( וחצי| ורבע)? (בבוקר|בצהריים|אחר הצהריים|בערב|בלילה)",
+            text,
+        )
+        if spoken:
+            day, number, fraction, period = spoken.groups()
+            names = (
+                "אחת",
+                "שתיים",
+                "שלוש",
+                "ארבע",
+                "חמש",
+                "שש",
+                "שבע",
+                "שמונה",
+                "תשע",
+                "עשר",
+                "אחת עשרה",
+                "שתים עשרה",
+            )
+            number = {"שתים": "שתיים", "שתיים עשרה": "שתים עשרה"}.get(number, number)
+            if number in names:
+                hour = names.index(number) + 1
+            elif re.fullmatch(r"[1-9]|1[0-2]", number):
+                hour = int(number)
+            else:
+                raise ValueError("Unrecognized hour")
+            if period in {"בצהריים", "אחר הצהריים", "בערב"}:
+                hour = hour % 12 + 12
+            elif period == "בלילה":
+                hour = 0 if hour == 12 else hour + 12 if hour >= 6 else hour
+            elif hour == 12:
+                raise ValueError("Ambiguous noon or midnight")
+            minute = {" וחצי": 30, " ורבע": 15}.get(fraction or "", 0)
+            text = f"{day or ''} {hour:02}:{minute:02}".strip()
         clock = re.fullmatch(
-            r"(?:(?P<day_word>היום|מחר)\s+)?(?P<hour>\d{1,2})[:.](?P<minute>\d{2})",
+            r"(?:(?P<day_word>היום|מחר|מחרתיים)\s+)?(?P<hour>\d{1,2})[:.](?P<minute>\d{2})",
             text,
         )
         if clock is None:
@@ -1881,8 +2059,8 @@ class TelegramRuntime:
             raise ValueError("Manual time is outside the valid clock range")
         day_word = clock.group("day_word")
         selected_date = (
-            local_now.date() + timedelta(days=1)
-            if day_word == "מחר"
+            local_now.date() + timedelta(days=2 if day_word == "מחרתיים" else 1)
+            if day_word in {"מחר", "מחרתיים"}
             else local_now.date()
             if day_word == "היום"
             else base_date or local_now.date()
@@ -1894,9 +2072,21 @@ class TelegramRuntime:
 
     async def _status_text(self) -> str:
         async with self._session_factory() as session:
-            tasks = await session.scalar(select(func.count()).select_from(Task))
-            commitments = await session.scalar(select(func.count()).select_from(Commitment))
-            approvals = await session.scalar(select(func.count()).select_from(ApprovalRequest))
+            tasks = await session.scalar(
+                select(func.count()).select_from(Task).where(Task.status == TaskStatus.PENDING)
+            )
+            commitments = await session.scalar(
+                select(func.count())
+                .select_from(Commitment)
+                .where(
+                    Commitment.status.not_in([CommitmentStatus.DONE, CommitmentStatus.CANCELLED])
+                )
+            )
+            approvals = await session.scalar(
+                select(func.count())
+                .select_from(ApprovalRequest)
+                .where(ApprovalRequest.status == ApprovalStatus.PENDING)
+            )
         state = "מושהה" if self._control.paused else "פעיל"
         return (
             "🤖 מצב הסוכן\n━━━━━━━━━━━━\n"
@@ -1907,19 +2097,27 @@ class TelegramRuntime:
         )
 
     @staticmethod
+    def _shortcuts() -> ReplyKeyboardMarkup:
+        return ReplyKeyboardMarkup(
+            [
+                ["היום", "מחר", "השבוע"],
+                ["בית", "קניות", "מה הכי דחוף"],
+                ["אישורים", "הבהרות", "הכל"],
+            ],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
+
+    @staticmethod
     def _help_text() -> str:
         return (
-            "👥 /groups — ניהול מעקב אחרי קבוצות WhatsApp\n\n"
-            "📘 /ci_cd — שליחת מדריך CI/CD ו־aaPanel\n\n"
-            "💬 אפשר פשוט לכתוב לי בעברית\n━━━━━━━━━━━━\n"
-            "• מה יש היום?\n"
-            "• מה ביומן?\n"
-            "• מה המשימות שלי?\n"
-            "• מה פתוח?\n"
-            "• מה ממתין לאישור? / ולהבהרה\n"
-            "• מה המצב?\n\n"
-            "• שלח לי את מסמך ה־CI/CD\n\n"
-            'אפשר גם לשלוח התחייבות חדשה, למשל: "תזכיר לי להתקשר לדניאל מחר ב־14:15".'
+            "🧭 מה תרצה לעשות?\n"
+            "• היום · מחר · השבוע · מה הכי דחוף\n"
+            "• בית · קניות · משימות · הכל\n"
+            "• אישורים · הבהרות · זיכרון\n\n"
+            "אפשר לכתוב ״תזכיר לי לקנות חלב מחר בשמונה בבוקר״.\n"
+            "אחרי רשימה אפשר לכתוב ״סיימתי את 2״.\n\n"
+            "קבוצות /groups · מצב /status · מדריך טכני /ci_cd"
         )
 
     async def _handle_spoken_request(self, update: Update, text: str | None = None) -> bool:
@@ -1950,6 +2148,7 @@ class TelegramRuntime:
                 "telegram_spoken_today", force=True, send=False
             )
             await message.reply_text(brief.content)
+            await self._remember_visible_items(update, "mixed", brief.visible_ids, brief.content)
             return True
         if intent == "calendar":
             if self._calendar_service is None:
@@ -1965,8 +2164,14 @@ class TelegramRuntime:
                 lines.append("✨ אין אירועים ביומן היום.")
             await message.reply_text("\n".join(lines))
             return True
-        if intent == "overview":
-            await self._render_open_overview(update)
+        if intent == "groups":
+            await self._render_groups(update)
+            return True
+        if intent == "memory":
+            await self._render_memory(update)
+            return True
+        if intent in {"overview", "home", "shopping", "tomorrow", "week", "urgent"}:
+            await self._render_open_overview(update, intent)
             return True
         if intent in {"pending_approvals", "pending_clarifications"}:
             await self._render_pending_requests(
@@ -1983,7 +2188,7 @@ class TelegramRuntime:
         if intent == "status":
             await message.reply_text(await self._status_text())
             return True
-        await message.reply_text(self._help_text())
+        await message.reply_text(self._help_text(), reply_markup=self._shortcuts())
         return True
 
     async def _render_pending_requests(self, update: Update, *, clarifications: bool) -> None:
@@ -2002,6 +2207,8 @@ class TelegramRuntime:
                 ).all()
             )
 
+        # Approval numbers refer to buttons, never to older task numbers.
+        await self._remember_visible_items(update, "mixed", [], "בקשות")
         selected = [
             approval
             for approval in approvals
@@ -2144,7 +2351,7 @@ class TelegramRuntime:
                             Event.event_type == "assistant.reply",
                             Event.conversation_external_id == str(chat.id),
                         )
-                        .order_by(Event.occurred_at.desc())
+                        .order_by(Event.occurred_at.desc(), Event.created_at.desc())
                         .limit(10)
                     )
                 ).all()
@@ -2275,7 +2482,7 @@ class TelegramRuntime:
                             Event.conversation_external_id == str(chat.id),
                             Event.content_text.is_not(None),
                         )
-                        .order_by(Event.occurred_at.desc())
+                        .order_by(Event.occurred_at.desc(), Event.created_at.desc())
                         .limit(10)
                     )
                 ).all()
@@ -2304,7 +2511,10 @@ class TelegramRuntime:
                 ],
             ]
             displayed = await self._latest_displayed_items(
-                session, recent_replies, reference_items, resolution.item_kind
+                session,
+                recent_replies,
+                reference_items,
+                None if resolution.ordinal else resolution.item_kind,
             )
 
         if resolution.older_months is not None:
@@ -2347,6 +2557,13 @@ class TelegramRuntime:
                 await message.reply_text(chunk)
             return
 
+        # A filtered view or brief must never expand "all" to hidden records.
+        if (
+            resolution.all_open
+            and recent_replies
+            and "visible_item_ids" in recent_replies[0].payload_json
+        ):
+            active_items = [item for item in displayed if item[2] == "active"]
         if resolution.all_open and resolution.action == "cancel":
             if not active_items:
                 await message.reply_text("✨ אין משימות או התחייבויות פתוחות למחיקה.")
@@ -2363,7 +2580,13 @@ class TelegramRuntime:
             for chunk in split_telegram_text(result_text):
                 await message.reply_text(chunk)
             return
-        if resolution.all_open:
+        if resolution.done_range:
+            first, last = resolution.done_range
+            if not 1 <= first <= last <= len(displayed):
+                await message.reply_text("הטווח לא נמצא ברשימה האחרונה. לא שיניתי דבר.")
+                return
+            active_items = [item for item in displayed[first - 1 : last] if item[2] == "active"]
+        if resolution.all_open or resolution.done_range:
             if not active_items:
                 await message.reply_text("✨ אין פריטים פתוחים לסגירה.")
                 return
@@ -2391,13 +2614,14 @@ class TelegramRuntime:
                 )
                 await session.commit()
             await message.reply_text(
-                f"לסמן כבוצעו את כל {len(active_items)} הפריטים הפתוחים?\n"
-                "משימות והתחייבויות שיתווספו אחר כך לא ייסגרו.",
+                f"לסמן כבוצעו {len(active_items)} פריטים?\n"
+                + "\n".join(f"• {item[1][:80]}" for item in active_items[:5])
+                + (f"\nועוד {len(active_items) - 5}" if len(active_items) > 5 else ""),
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [
                             InlineKeyboardButton(
-                                "✅ כן, סיימתי הכל", callback_data=f"bulkdone:{snapshot_id}"
+                                "✅ כן, סיימתי", callback_data=f"bulkdone:{snapshot_id}"
                             ),
                             InlineKeyboardButton(
                                 "✖️ השאר פתוח", callback_data=f"bulkkeep:{snapshot_id}"
@@ -2421,7 +2645,9 @@ class TelegramRuntime:
         target: tuple[uuid.UUID, str, str] | None = None
         if resolution.ordinal is not None:
             if 1 <= resolution.ordinal <= len(displayed):
-                target = displayed[resolution.ordinal - 1]
+                candidate = displayed[resolution.ordinal - 1]
+                if resolution.item_kind is None or candidate in reference_items:
+                    target = candidate
         elif resolution.title_hint:
             normalized_hint = self._normalize_item_reference(resolution.title_hint)
             ranked = sorted(
@@ -2438,12 +2664,12 @@ class TelegramRuntime:
                 )
                 for item_id, title, state in reference_items
             )
-            if ranked and ranked[-1][0] >= 0.60:
+            if len(normalized_hint) >= 3 and ranked and ranked[-1][0] >= 0.85:
                 score, item_id, title, state = ranked[-1]
                 second_score = ranked[-2][0] if len(ranked) > 1 else 0.0
                 if len(ranked) == 1 or score - second_score >= 0.08:
                     target = (item_id, title, state)
-        elif not resolution.all_visible and len(displayed) == 1:
+        elif not resolution.all_visible and not resolution.ambiguous and len(displayed) == 1:
             target = displayed[0]
 
         if target is None:
@@ -2456,12 +2682,12 @@ class TelegramRuntime:
                         callback_data=f"{callback_action}:{item_id}",
                     )
                 ]
-                for item_id, title, _state in active_items[:4]
+                for item_id, title, state in (displayed or active_items)[:4]
+                if state == "active"
             ]
             await message.reply_text(
                 (
-                    "אין לי רשימה אחרונה מזוהה לביטול. הצג את המשימות או ההתחייבויות, "
-                    "ואז כתוב „תמחק הכל” כדי לבטל רק את הפריטים שיוצגו."
+                    "אין לי רשימה אחרונה מזוהה לביטול. כתוב ״הכל״ ואז ״בטל״ ומספר פריט."
                     if resolution.all_visible
                     else "לא ברור לי לאיזה פריט התכוונת. בחר פריט או כתוב את שמו:"
                 ),
@@ -2493,6 +2719,9 @@ class TelegramRuntime:
         item_kind: Literal["task", "commitment"] | None,
     ) -> list[tuple[uuid.UUID, str, str]]:
         """Resolve only the newest shown list, never guess from older lists or prose."""
+        if len(replies) > 1 and replies[0].occurred_at == replies[1].occurred_at:
+            # Two lists can share a clock tick. A UUID cannot tell which was newer.
+            return []
         for reply in replies:
             payload = reply.payload_json or {}
             if "visible_item_ids" in payload:
@@ -2528,7 +2757,7 @@ class TelegramRuntime:
                 r"^\s*(?:[-•*]|\d+[.)])\s+(.+)$", reply.content_text or "", re.MULTILINE
             )
             if not lines:
-                continue
+                return []
             displayed = []
             for line in lines:
                 normalized = self._normalize_item_reference(line)

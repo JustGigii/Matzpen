@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     whatsapp_max_media_bytes: int = Field(default=18_874_368, ge=1, le=20_000_000)
     whatsapp_event_retention_days: int = Field(default=30, ge=1, le=365)
     whatsapp_disconnect_warning_minutes: int = Field(default=10, ge=1, le=1440)
+    whatsapp_notify_unknown_calls: bool = False
     whatsapp_prompt_new_groups: bool = False
 
     shortcut_bearer_token: SecretStr | None = None

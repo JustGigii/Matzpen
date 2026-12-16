@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -193,6 +194,7 @@ class MorningBriefTriggerRequest(BaseModel):
 
 
 class MorningBriefResponse(BaseModel):
+    visible_ids: list[UUID] = Field(default_factory=list, exclude=True)
     local_date: str
     content: str
     generated: bool

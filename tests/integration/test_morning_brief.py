@@ -148,7 +148,7 @@ async def test_morning_trigger_rejects_bad_token(
         assert response.status_code == 401
 
 
-async def test_ten_am_questions_survive_early_brief_and_service_restart(
+async def test_ten_am_briefs_survive_early_brief_and_service_restart(
     app_factory: Callable[[list[ExtractionResult] | None], FastAPI],
     client_for_app: Callable[[FastAPI], AsyncIterator[AsyncClient]],
     fixed_now: datetime,
@@ -173,7 +173,7 @@ async def test_ten_am_questions_survive_early_brief_and_service_restart(
         assert await restarted.trigger_fallback_if_due(due + timedelta(days=1)) is True
         notifier = cast(FakeTelegramNotifier, app.state.notifier)
         assert len(notifier.notifications) == 3
-        assert "אילו משימות או התחייבויות כבר ביצעת" in notifier.notifications[-1].text
+        assert "🌤️ היום" in notifier.notifications[-1].text
 
 
 async def test_brief_includes_past_future_and_undated_items_with_full_dates(
@@ -199,8 +199,8 @@ async def test_brief_includes_past_future_and_undated_items_with_full_dates(
             assert brief.content.count(title) == 1
         assert "30.07.2026 13:00" in brief.content
         assert "04.08.2026 13:00" in brief.content
-        assert "לפריטים ללא תאריך" in brief.content
-        assert "הפריטים שבאיחור" in brief.content
+        assert "ללא תאריך" in brief.content
+        assert "באיחור" in brief.content
 
 
 async def test_failed_ten_am_delivery_retries_without_duplicate_success(
@@ -233,7 +233,7 @@ async def test_failed_ten_am_delivery_retries_without_duplicate_success(
         assert delivery.await_count == 2
 
 
-async def test_complete_ten_am_report_is_delivered_in_telegram_chunks(
+async def test_busy_morning_fits_one_message_with_link_to_full_list(
     app_factory: Callable[[list[ExtractionResult] | None], FastAPI],
     client_for_app: Callable[[FastAPI], AsyncIterator[AsyncClient]],
     fixed_now: datetime,
@@ -257,12 +257,47 @@ async def test_complete_ten_am_report_is_delivered_in_telegram_chunks(
         briefs = cast(MorningBriefService, app.state.morning_brief_service)
         assert await briefs.trigger_fallback_if_due(fixed_now) is True
         chunks = [call.kwargs["text"] for call in bot.send_message.await_args_list]
-        assert len(chunks) > 1
+        assert len(chunks) == 1
         assert all(len(chunk.encode("utf-16-le")) // 2 <= 4096 for chunk in chunks)
         async with app.state.session_factory() as session:
             stored = await session.scalar(select(MorningBrief))
             assert stored is not None
             assert "".join(chunks) == stored.content
             assert stored.sent_at == fixed_now
-        assert "אילו משימות או התחייבויות כבר ביצעת" in chunks[-1]
+        assert "עוד 25 פריטים" in chunks[0]
+        assert "הכל" in chunks[0]
+        assert chunks[0].count("משימה ") == 5
         assert await briefs.trigger_fallback_if_due(fixed_now) is False
+
+
+async def test_backlog_never_crowds_out_today_or_undated_tasks(
+    app_factory: Callable[[list[ExtractionResult] | None], FastAPI],
+    client_for_app: Callable[[FastAPI], AsyncIterator[AsyncClient]],
+    fixed_now: datetime,
+) -> None:
+    from personal_agent.domain.models import Task
+
+    app = app_factory()
+    async for _ in client_for_app(app):
+        async with app.state.session_factory() as session:
+            session.add_all(
+                [
+                    Task(title=f"late {i}", due_at=fixed_now - timedelta(days=i + 1))
+                    for i in range(29)
+                ]
+            )
+            session.add_all([Task(title=f"open {i}") for i in range(34)])
+            session.add_all(
+                [
+                    Task(title="today", due_at=fixed_now + timedelta(hours=1)),
+                    Task(title="tomorrow", due_at=fixed_now + timedelta(days=1)),
+                ]
+            )
+            await session.commit()
+        brief = await app.state.morning_brief_service.trigger("test", send=False)
+        assert "1. today" in brief.content
+        assert "tomorrow" in brief.content and "open " in brief.content
+        assert "late 28 " not in brief.content
+        assert len(brief.visible_ids) == 5
+        assert "עוד 60 פריטים" in brief.content
+        assert "visible_ids" not in brief.model_dump()

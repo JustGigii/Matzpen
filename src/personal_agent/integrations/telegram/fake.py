@@ -1,4 +1,5 @@
 from datetime import datetime
+from uuid import UUID
 
 from personal_agent.integrations.telegram.base import Notification
 
@@ -19,6 +20,9 @@ class FakeTelegramNotifier:
             )
         )
         return message_id
+
+    async def send_brief(self, text: str, visible_ids: list[UUID]) -> None:
+        await self.send_text(text)
 
     async def pending_internal_action(
         self, approval_id: str, summary: str, execute_after: datetime

@@ -242,7 +242,7 @@ async def _statuses(runtime: TelegramRuntime) -> dict[uuid.UUID, TaskStatus]:
         return {task.id: task.status for task in (await session.scalars(select(Task))).all()}
 
 
-@pytest.mark.parametrize("text", ["תמחק הכל", "תעיף את כולם", "זה לא רלוונטי", "תוריד אותם"])
+@pytest.mark.parametrize("text", ["תמחק הכל", "תעיף את כולם", "כל זה לא רלוונטי", "תוריד אותם"])
 def test_bulk_cancellation_phrases_are_classified(text: str) -> None:
     resolution = classify_item_resolution(text)
 
@@ -313,7 +313,7 @@ async def test_counted_older_months_cancels_only_matching_dates(runtime: Telegra
     assert "בוטלו 2 פריטים" in update.message.reply_text.await_args.args[0]
 
 
-@pytest.mark.parametrize("text", ["תעיף את כולם", "זה לא רלוונטי"])
+@pytest.mark.parametrize("text", ["תעיף את כולם", "כל זה לא רלוונטי"])
 async def test_bulk_cancellation_resolves_shown_items_only(
     runtime: TelegramRuntime,
     text: str,
@@ -715,3 +715,120 @@ def test_telegram_chunking_preserves_long_unicode_text() -> None:
     assert all(len(chunk.encode("utf-16-le")) // 2 <= 3900 for chunk in chunks)
     with pytest.raises(ValueError):
         split_telegram_text("📅", limit=1)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("מה ממתין לאישןר", "pending_approvals"),
+        ("מה צריך הבהרה", "pending_clarifications"),
+        ("מה התחייביות שלי", "commitments"),
+        ("מה התחייבות שלי", "commitments"),
+        ("מה שי לי השבוע", "week"),
+        ("מה הכי קיריטי", "urgent"),
+        ("אז מה יש", "overview"),
+        ("נה יש היום", "today"),
+        ("מה אתה ידוע עלי", "memory"),
+        ("איזה משיומית יש לי", "tasks"),
+    ],
+)
+def test_short_navigation(text: str, expected: str) -> None:
+    assert classify_spoken_intent(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["תזכיר לי למחוק את השני", "תזכיר לי לבדוק מה המשימות שלי", "תוסיף משימה לקנות חלב", "לא טופל"],
+)
+def test_new_request_is_not_a_resolution(text: str) -> None:
+    assert classify_spoken_intent(text) is None
+    assert classify_item_resolution(text) is None
+
+
+@pytest.mark.parametrize(
+    "text", ["זה לא רלוונטי", "לא רלוונטי", "תמחק הכל חוץ מהשני", "טוב הם לא רלוונטיים"]
+)
+async def test_uncertain_scope_never_cancels_a_list(runtime: TelegramRuntime, text: str) -> None:
+    ids = await _tasks(runtime, 3)
+    await runtime._remember_visible_items(_update(""), "task", ids[:2], "רשימה")
+    update = _update(text)
+    assert await runtime._handle_spoken_request(update)
+    assert await _statuses(runtime) == dict.fromkeys(ids, TaskStatus.PENDING)
+    assert len(update.message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard) == 2
+
+
+async def test_range_is_confirmed_in_displayed_order(runtime: TelegramRuntime) -> None:
+    ids = await _tasks(runtime, 4)
+    await runtime._remember_visible_items(_update(""), "task", ids[::-1], "רשימה")
+    update = _update("משחמות 1 עד 3 סיימתי")
+    assert await runtime._handle_spoken_request(update)
+    assert await _statuses(runtime) == dict.fromkeys(ids, TaskStatus.PENDING)
+    data = (
+        update.message.reply_text.await_args.kwargs["reply_markup"]
+        .inline_keyboard[0][0]
+        .callback_data
+    )
+    update.callback_query = SimpleNamespace(
+        data=data, answer=AsyncMock(), edit_message_text=AsyncMock()
+    )
+    await runtime._callback(update, SimpleNamespace())
+    assert await _statuses(runtime) == {
+        ids[0]: TaskStatus.PENDING,
+        **dict.fromkeys(ids[1:], TaskStatus.DONE),
+    }
+
+
+async def test_home_shopping_and_week_views_are_scoped(runtime: TelegramRuntime) -> None:
+    now = datetime.now(UTC)
+    async with runtime._session_factory() as session:
+        session.add_all(
+            [
+                Task(title="לקנות חלב"),
+                Task(title="לכבס בגדים", due_at=now + timedelta(days=1)),
+                Task(title="ללמוד למבחן", due_at=now + timedelta(days=10)),
+            ]
+        )
+        await session.commit()
+    for phrase, expected in [
+        ("בית", ["לקנות חלב", "לכבס בגדים"]),
+        ("קניות", ["לקנות חלב"]),
+        ("השבוע", ["לכבס בגדים"]),
+        ("מחר", ["לכבס בגדים"]),
+    ]:
+        update = _update(phrase)
+        assert await runtime._handle_spoken_request(update)
+        answer = update.message.reply_text.await_args.args[0]
+        for title in ["לקנות חלב", "לכבס בגדים", "ללמוד למבחן"]:
+            assert (title in answer) == (title in expected)
+
+
+async def test_schedule_keeps_displayed_order_for_follow_up(runtime: TelegramRuntime) -> None:
+    ids = await _tasks(runtime, 3)
+    runtime._primary_user_id = 123
+    runtime.send_text = AsyncMock()
+    await runtime.send_brief("רשימה", [ids[2], ids[0]])
+    assert await runtime._handle_spoken_request(_update("1. לבטל"))
+    assert await _statuses(runtime) == {
+        ids[2]: TaskStatus.CANCELLED,
+        **dict.fromkeys(ids[:2], TaskStatus.PENDING),
+    }
+
+
+async def test_filtered_delete_cannot_include_hidden_records(runtime: TelegramRuntime) -> None:
+    ids = await _tasks(runtime, 3)
+    await runtime._remember_visible_items(_update(""), "mixed", ids[1:], "רשימה")
+    assert await runtime._handle_spoken_request(_update("תמחק הכל"))
+    assert await _statuses(runtime) == {
+        ids[0]: TaskStatus.PENDING,
+        **dict.fromkeys(ids[1:], TaskStatus.CANCELLED),
+    }
+
+
+async def test_menu_buttons_are_read_only_and_routable(runtime: TelegramRuntime) -> None:
+    update = _update("תפריט")
+    assert await runtime._handle_spoken_request(update)
+    keyboard = update.message.reply_text.await_args.kwargs["reply_markup"].keyboard
+    for row in keyboard:
+        for button in row:
+            assert classify_spoken_intent(button.text) is not None
+            assert classify_item_resolution(button.text) is None

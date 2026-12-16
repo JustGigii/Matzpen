@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
+from uuid import UUID
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,8 @@ class TextNotifier(Protocol):
 
 
 class TelegramNotifier(TextNotifier, Protocol):
+    async def send_brief(self, text: str, visible_ids: list[UUID]) -> None: ...
+
     async def pending_internal_action(
         self, approval_id: str, summary: str, execute_after: datetime
     ) -> str: ...

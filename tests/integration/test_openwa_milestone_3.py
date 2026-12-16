@@ -1173,3 +1173,24 @@ async def test_connectivity_status_warning_body_limit_and_read_only_surface(
         assert all(not hasattr(remote_https_client, method) for method in forbidden_methods)
     finally:
         await remote_https_client.aclose()
+
+
+async def test_unknown_calls_are_stored_without_interrupting(tmp_path: Path) -> None:
+    app = build_app(tmp_path / "calls.db", MutableClock(datetime(2026, 8, 1, 9, tzinfo=UTC)))
+    async with app_client(app) as client:
+        for key, name in [("call1", None), ("call2", "דניאל")]:
+            result = await signed_post(
+                client, make_payload(key, None, event="call.received", senderName=name)
+            )
+            assert result.status_code == 202
+        async with app.state.session_factory() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(Event)
+                    .where(Event.event_type == "call.received")
+                )
+                == 2
+            )
+        assert len(app.state.notifier.notifications) == 1
+        assert "דניאל" in app.state.notifier.notifications[0].text

@@ -3,6 +3,7 @@ import hashlib
 from collections.abc import Callable
 from datetime import UTC, datetime, time, timedelta
 from itertools import pairwise
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -61,7 +62,7 @@ class MorningBriefService:
                         trigger_source=existing.trigger_source,
                     )
 
-            content, surfaced_ids = await self._render(effective_at)
+            content, visible_ids, surfaced_ids = await self._render(effective_at)
             content_hash = hashlib.sha256(content.encode()).hexdigest()
             async with self._session_factory() as session:
                 brief = await session.scalar(
@@ -105,7 +106,7 @@ class MorningBriefService:
                 await session.commit()
             sent = False
             if send:
-                await self._notifier.send_text(content)
+                await self._notifier.send_brief(content, visible_ids)
                 async with self._session_factory() as session:
                     delivered_brief = await session.scalar(
                         select(MorningBrief).where(MorningBrief.local_date == local_date)
@@ -117,6 +118,7 @@ class MorningBriefService:
             return MorningBriefResponse(
                 local_date=local_date.isoformat(),
                 content=content,
+                visible_ids=visible_ids,
                 generated=True,
                 sent=sent,
                 trigger_source=trigger_source,
@@ -155,7 +157,7 @@ class MorningBriefService:
                     await session.commit()
             return result.generated and result.sent
 
-    async def _render(self, effective_at: datetime) -> tuple[str, list[object]]:
+    async def _render(self, effective_at: datetime) -> tuple[str, list[UUID], list[UUID]]:
         local_now = effective_at.astimezone(self._timezone)
         local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
         local_end = local_start + timedelta(days=1)
@@ -199,63 +201,80 @@ class MorningBriefService:
                 ).all()
             )
 
-        entries: list[tuple[datetime | None, str]] = []
-        for event in calendar_events:
-            entries.append((event.start, f"🗓️ {self._local_time(event.start)} — {event.summary}"))
-        surfaced_ids: list[object] = []
-        for commitment in commitments:
-            surfaced_ids.append(commitment.id)
-            if commitment.due_at is not None and commitment.due_at < effective_at:
-                text = (
-                    f"⚠️ התחייבות באיחור — {self._local_time(commitment.due_at)}"
-                    f" — {commitment.summary}"
-                )
-            elif commitment.due_at is None:
-                text = f"📌 התחייבות ללא תאריך — {commitment.summary}"
-            else:
-                text = (
-                    f"⏰ התחייבות עד {self._local_time(commitment.due_at)} — {commitment.summary}"
-                )
-            entries.append((commitment.due_at, text))
-        for task in tasks:
-            text = (
-                f"📌 משימה ללא תאריך — {task.title}"
-                if task.due_at is None
-                else f"☑️ משימה עד {self._local_time(task.due_at)} — {task.title}"
-            )
-            if task.due_at is not None and task.due_at < effective_at:
-                text = f"⚠️ משימה באיחור — {self._local_time(task.due_at)} — {task.title}"
-            entries.append((task.due_at, text))
-        entries.sort(key=lambda entry: entry[0] or utc_end)
+        items: list[Task | Commitment] = [*tasks, *commitments]
 
-        lines = ["🌤️ בוקר טוב", "━━━━━━━━━━━━", "📅 אירועי היום וכל המשימות וההתחייבויות הפתוחות:"]
-        lines.extend(f"{index}. {text}" for index, (_, text) in enumerate(entries, start=1))
-        if not entries:
-            lines.append("✨ אין היום פריטים מתוזמנים או התחייבויות פתוחות.")
-        if approvals:
-            lines.append(f"\n✋ ממתינות {len(approvals)} בקשות אישור או הבהרה.")
-        tight = self._tight_transitions(calendar_events)
-        if tight:
-            lines.append(f"\n⚠️ מעבר צפוף: {tight}")
-        if entries:
-            lines.append("\n🎯 עדיפות מוצעת: להתחיל בפריט 1.")
-        lines.extend(
-            [
-                "\n❓ בדיקת בוקר:",
-                "• אילו משימות או התחייבויות כבר ביצעת? כתוב את שמותיהן כדי לסמן אותן.",
-                "• מה הכי חשוב לך לקדם היום?",
-            ]
+        def rank(item: Task | Commitment) -> tuple[int, float, str]:
+            due = item.due_at
+            if due is None:
+                return (3, -item.created_at.timestamp(), str(item.id))
+            if effective_at <= due < utc_end:
+                return (0, due.timestamp(), str(item.id))
+            if due < effective_at:
+                return (1, -due.timestamp(), str(item.id))
+            return (2, due.timestamp(), str(item.id))
+
+        # Prioritize today's deadlines, then leave room for each kind of backlog.
+        groups: list[list[Task | Commitment]] = [[], [], [], []]
+        for item in sorted(items, key=rank):
+            groups[rank(item)[0]].append(item)
+        today, late, upcoming_tasks, undated = groups
+        if undated:
+            # Keep a stable order for the day, rotate through the backlog over time.
+            offset = local_now.date().toordinal() % len(undated)
+            undated = undated[offset:] + undated[:offset]
+        visible = (
+            today
+            + late[:2]
+            + upcoming_tasks[:1]
+            + undated[:2]
+            + late[2:]
+            + upcoming_tasks[1:]
+            + undated[2:]
+        )[:5]
+        lines = [f"🌤️ היום • {local_now:%d.%m}", "━━━━━━━━━━━━"]
+        upcoming = sorted(
+            (event for event in calendar_events if event.end > effective_at),
+            key=lambda event: event.start,
         )
-        open_items: list[Commitment | Task] = [*commitments, *tasks]
-        if any(item.due_at is None for item in open_items):
-            lines.append("• אילו תאריכים ושעות לקבוע לפריטים ללא תאריך?")
-        if any(item.due_at is not None and item.due_at < effective_at for item in open_items):
-            lines.append("• מה לעשות עם הפריטים שבאיחור: לבצע היום, לדחות או לבטל?")
-        if any(item.due_at is not None for item in open_items):
-            lines.append("• אילו פריטים מתוזמנים צריך לדחות, ולאיזה תאריך ושעה?")
+        for event in upcoming[:4]:
+            title = " ".join(event.summary.split())[:100]
+            lines.append(f"🗓️ {event.start.astimezone(self._timezone):%H:%M} · {title}")
+        if len(upcoming) > 4:
+            lines.append(f"עוד {len(upcoming) - 4} אירועים ב־/calendar")
         if calendar_unavailable:
-            lines.append("\n📵 Google Calendar אינו זמין כרגע; הסיכום הפנימי נשמר.")
-        return "\n".join(lines), surfaced_ids
+            lines.append("📵 היומן לא זמין כרגע.")
+        tight = self._tight_transitions(upcoming)
+        if tight:
+            lines.append(f"⚠️ {tight[:180]}")
+        if visible:
+            lines.append("\n📌 משימות והתחייבויות")
+        for index, item in enumerate(visible, 1):
+            title = " ".join((item.title if isinstance(item, Task) else item.summary).split())
+            if len(title) > 110:
+                title = title[:109] + "…"
+            when = self._local_time(item.due_at)
+            if item.due_at is None:
+                when = "ללא תאריך"
+            elif item.due_at < effective_at:
+                when = f"באיחור · {when}"
+            elif item.due_at < utc_end:
+                when = f"היום {item.due_at.astimezone(self._timezone):%H:%M}"
+            lines.append(f"{index}. {title} · {when}")
+        if not items and not upcoming:
+            lines.append("אין משימות פתוחות או אירועים קרובים ברשימה.")
+        if len(items) > len(visible):
+            lines.append(f"עוד {len(items) - len(visible)} פריטים · כתוב ״הכל״")
+            if late or undated:
+                lines.append(f"בסך הכול {len(late)} באיחור · {len(undated)} ללא תאריך")
+        if approvals:
+            lines.append(f"ממתינות {len(approvals)} בקשות · ״אישורים״ או ״הבהרות״")
+        if visible:
+            lines.append("\nאפשר לכתוב ״סיימתי את 1״ או ״בטל 1״.")
+        return (
+            "\n".join(lines),
+            [item.id for item in visible],
+            [item.id for item in visible if isinstance(item, Commitment)],
+        )
 
     def _local_time(self, value: datetime | None) -> str:
         if value is None:

@@ -69,8 +69,10 @@ async def test_approval_and_reminder_time_pickers_offer_manual_entry(tmp_path: P
         await engine.dispose()
 
 
+@pytest.mark.parametrize("retry", [False, True])
 async def test_replying_to_manual_time_prompt_resolves_the_original_approval(
     tmp_path: Path,
+    retry: bool,
 ) -> None:
     engine = create_engine(f"sqlite+aiosqlite:///{(tmp_path / 'manual-time.db').as_posix()}")
     factory = create_session_factory(engine)
@@ -124,6 +126,14 @@ async def test_replying_to_manual_time_prompt_resolves_the_original_approval(
             reply_text=AsyncMock(),
         )
 
+        if retry:
+            message.text = "29:90"
+            message.reply_text.return_value = SimpleNamespace(message_id=902)
+            assert await runtime._handle_manual_time_reply(message, "123")
+            runtime._confirmation_service.resolve_time.assert_not_awaited()
+            message.reply_to_message.message_id = 902
+            message.message_id = 903
+            message.text = "19:30"
         assert await runtime._handle_manual_time_reply(message, "123") is True
 
         selected = runtime._confirmation_service.resolve_time.await_args.args[1]
@@ -131,7 +141,9 @@ async def test_replying_to_manual_time_prompt_resolves_the_original_approval(
         assert "19:30" in message.reply_text.await_args.args[0]
         async with factory() as session:
             prompt = (
-                await session.scalars(select(Event).where(Event.external_id == "900"))
+                await session.scalars(
+                    select(Event).where(Event.external_id == ("902" if retry else "900"))
+                )
             ).first()
             assert prompt is not None
             assert prompt.processing_status is ProcessingStatus.PROCESSED
@@ -149,3 +161,20 @@ def test_manual_time_parser_accepts_tomorrow_and_rejects_invalid_clock() -> None
     assert selected.isoformat() == "2026-08-04T08:15:00+03:00"
     with pytest.raises(ValueError):
         runtime._parse_manual_datetime("29:99", None, reference)
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("מחר בשלוש בצהריים", "2026-08-04T15:00"),
+        ("מחר ב־08:15", "2026-08-04T08:15"),
+        ("מחרתיים בשבע וחצי בערב", "2026-08-05T19:30"),
+        ("מחר בשעה שמונה בבוקר", "2026-08-04T08:00"),
+        ("מחר ב-9 בערב", "2026-08-04T21:00"),
+    ],
+)
+def test_hebrew_clock_phrases(phrase: str, expected: str) -> None:
+    runtime = object.__new__(TelegramRuntime)
+    runtime._timezone = ZoneInfo("Asia/Jerusalem")
+    reference = datetime(2026, 8, 3, 16, 0, tzinfo=UTC)
+    assert runtime._parse_manual_datetime(phrase, None, reference).isoformat().startswith(expected)

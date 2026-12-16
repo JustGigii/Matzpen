@@ -956,9 +956,10 @@ class WhatsAppService:
             event, created = await EventRepository(session).add_if_absent(normalized)
             event.processing_status = ProcessingStatus.PROCESSED
             await session.commit()
-        if created:
+        caller = (data.sender_name or "").strip()
+        if created and (caller or self._settings.whatsapp_notify_unknown_calls):
             await self._notifier.send_text(
-                f"📞 שיחת WhatsApp נכנסת מ־{data.sender_name or 'איש קשר לא מזוהה'}."
+                f"📞 שיחת WhatsApp נכנסת מ־{caller or 'איש קשר לא מזוהה'}."
             )
         return OpenWAWebhookResponse(
             accepted=True,
