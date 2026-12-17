@@ -17,6 +17,7 @@ from personal_agent.domain.enums import (
     ActionType,
     ApprovalStatus,
     CommitmentStatus,
+    EventSource,
     ProcessingStatus,
     ReminderStatus,
     TaskStatus,
@@ -189,7 +190,12 @@ class IntakeService:
                 task_ids: list[str] = []
                 approvals: list[ApprovalRequest] = []
                 superseded_message_ids: list[str] = []
-                force_confirmation = bool(event.payload_json.get("force_confirmation", False))
+                partial_media = event.source == EventSource.WHATSAPP and bool(
+                    event.payload_json.get("unread_attachments")
+                )
+                force_confirmation = partial_media or bool(
+                    event.payload_json.get("force_confirmation", False)
+                )
                 items = self._ensure_explicit_link_commitment(extraction.items, event)
                 items = filter_extraction_items(
                     event.content_text or "",
@@ -254,6 +260,9 @@ class IntakeService:
                         automatic,
                         self._conversation_context(event),
                     )
+                    if partial_media:
+                        approval.execute_after = None
+                        approval.action_payload["partial_media"] = True
                     session.add(approval)
                     await session.flush()
                     if commitment is not None:
@@ -312,6 +321,8 @@ class IntakeService:
                             item_payload,
                             approval.action_payload.get("conversation_context"),
                         )
+                        if approval.action_payload.get("partial_media"):
+                            detail += "\n⚠️ קובץ לא נקרא. ההצעה מבוססת על הטקסט הזמין."
                         if approval.action_type == DETAIL_CLARIFICATION_ACTION:
                             question, options = self._detail_prompt(item_payload)
                             message_id = await self._notifier.detail_clarification_request(
@@ -448,13 +459,18 @@ class IntakeService:
                 item.ambiguous or item.needs_clarification or item.requires_user_confirmation
             ):
                 approval.action_type = CLARIFICATION_ACTION
-                approval.execute_after = self._now() + timedelta(
-                    minutes=self._clarification_fallback_minutes
+                approval.execute_after = (
+                    None
+                    if approval.action_payload.get("partial_media")
+                    else self._now() + timedelta(minutes=self._clarification_fallback_minutes)
                 )
                 await session.commit()
                 return ClarificationResolution(state="time", summary=item.summary)
             requires_confirmation = bool(
-                item.calendar_worthy or item.calendar_event is not None or item.timetable_rows
+                approval.action_payload.get("partial_media")
+                or item.calendar_worthy
+                or item.calendar_event is not None
+                or item.timetable_rows
             )
             approval.action_type = EXTRACTION_CONFIRMATION_ACTION
             approval.execute_after = None

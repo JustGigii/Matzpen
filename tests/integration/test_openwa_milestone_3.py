@@ -1265,3 +1265,58 @@ async def test_simultaneous_flushes_do_not_process_twice(tmp_path: Path) -> None
             sum(await asyncio.gather(service.flush_due_buffers(), service.flush_due_buffers())) == 1
         )
         assert len(app.state.llm_provider.requests) == 1
+
+
+async def test_attachment_http_failure_salvages_text_with_explicit_approval(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from httpx import HTTPStatusError, Request
+
+    from personal_agent.domain.enums import ProcessingStatus
+
+    clock = MutableClock(datetime(2026, 8, 1, 9, tzinfo=UTC))
+    reader = FakeOpenWAReadClient()
+    app = build_app(tmp_path / "attachment.db", clock, results=[extraction()], openwa_client=reader)
+    async with app_client(app) as client:
+        service = cast(WhatsAppService, app.state.whatsapp_service)
+        request = Request("GET", "https://example.invalid/attachment")
+        error = HTTPStatusError(
+            "unavailable", request=request, response=Response(502, request=request)
+        )
+        for mid, body in [("caption", "אשלח מחר את הקובץ"), ("audio", None)]:
+            payload = make_payload(
+                mid,
+                body,
+                event="message.sent",
+                from_me=True,
+                chat_id=mid,
+                messageType="voice",
+                media={"type": "voice", "mimeType": "audio/ogg", "size": 16},
+            )
+            assert (await signed_post(client, payload)).json()["buffered"]
+        with patch.object(reader, "download_media", side_effect=error):
+            for seconds in [180, 60, 300]:
+                clock.value += timedelta(seconds=seconds)
+                assert await service.flush_due_buffers() == 0
+                assert not app.state.llm_provider.requests
+            clock.value += timedelta(seconds=1800)
+            assert await service.flush_due_buffers() == 0
+            assert len(app.state.llm_provider.requests) == 1
+            assert "אשלח מחר את הקובץ" in app.state.llm_provider.requests[0].content_text
+            assert "לא הושלמו 2" in await service.queue_status_text()
+        async with app.state.session_factory() as session:
+            approval = (await session.scalars(select(ApprovalRequest))).one()
+            assert approval.execute_after is None and approval.action_payload["partial_media"]
+            assert await session.scalar(select(Task)) is None
+            assert (
+                list(
+                    await session.scalars(
+                        select(Event.processing_status).where(
+                            Event.external_id.in_(["audio", "caption"])
+                        )
+                    )
+                )
+                == [ProcessingStatus.FAILED] * 2
+            )
+        clock.value += timedelta(days=2)
+        assert "לא הושלמו 0" in await service.queue_status_text()

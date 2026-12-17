@@ -6,7 +6,8 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+import httpx
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from personal_agent.core.config import Settings
@@ -50,6 +51,7 @@ from personal_agent.repositories.events import EventRepository
 from personal_agent.services.intake import IntakeService
 from personal_agent.services.media import MediaAttachment, MediaTextService, MediaValidationError
 
+BUFFER_DELAYS = (60, 300, 1800)
 MESSAGE_EVENTS = {
     "message.received",
     "message.sent",
@@ -392,6 +394,29 @@ class WhatsAppService:
         async with self._flush_lock:
             return await self._flush_ready(require_aware(at or self._now()))
 
+    async def queue_status_text(self) -> str:
+        cutoff = self._now() - timedelta(hours=self._settings.whatsapp_auto_process_hours)
+        async with self._session_factory() as session:
+            counts = {
+                key: total
+                for key, total in await session.execute(
+                    select(WhatsAppConversationBuffer.status, func.count())
+                    .where(
+                        (WhatsAppConversationBuffer.last_message_at >= cutoff)
+                        | (WhatsAppConversationBuffer.created_at >= cutoff)
+                    )
+                    .group_by(WhatsAppConversationBuffer.status)
+                )
+            }
+        pending = counts.get(WhatsAppBufferStatus.PENDING, 0) + counts.get(
+            WhatsAppBufferStatus.PROCESSING, 0
+        )
+        failures = counts.get(WhatsAppBufferStatus.FAILED, 0)
+        return (
+            f"WhatsApp · ב־{self._settings.whatsapp_auto_process_hours} השעות האחרונות\n"
+            f"בטיפול {pending} · לא הושלמו {failures}"
+        )
+
     async def _flush_ready(self, effective_at: datetime) -> int:
         cutoff = effective_at - timedelta(hours=self._settings.whatsapp_auto_process_hours)
         states = (WhatsAppBufferStatus.PENDING, WhatsAppBufferStatus.PROCESSING)
@@ -451,7 +476,7 @@ class WhatsAppService:
             buffer = await session.get(WhatsAppConversationBuffer, buffer_id)
             if buffer is None or buffer.status != WhatsAppBufferStatus.PROCESSING:
                 return
-            delays = (60, 300, 1800)
+            delays = BUFFER_DELAYS
             previous = list(
                 await session.scalars(
                     select(AuditLog.id)
@@ -565,8 +590,13 @@ class WhatsAppService:
 
         await self._resolve_conversation_display_name(conversation)
 
-        await self._process_events(
-            session_id, conversation, events, batch_key=batch_key, urgent=urgent
+        missing = await self._process_events(
+            session_id,
+            conversation,
+            events,
+            batch_key=batch_key,
+            urgent=urgent,
+            buffer_id=buffer_id,
         )
 
         async with self._session_factory() as session:
@@ -578,30 +608,40 @@ class WhatsAppService:
                 or stored_buffer.status != WhatsAppBufferStatus.PROCESSING
             ):
                 return False
-            stored_buffer.status = WhatsAppBufferStatus.PROCESSED
-            stored_buffer.processed_at = effective_at
-            latest = max(event.occurred_at for event in events)
-            conversation.processing_watermark = max(
-                conversation.processing_watermark or latest, latest
+            stored_buffer.status = (
+                WhatsAppBufferStatus.FAILED if missing else WhatsAppBufferStatus.PROCESSED
             )
+            if not missing:
+                stored_buffer.processed_at = effective_at
+                latest = max(event.occurred_at for event in events)
+                conversation.processing_watermark = max(
+                    conversation.processing_watermark or latest, latest
+                )
             for event_id in event_ids:
                 event = await session.get(Event, event_id)
                 if event is not None:
-                    event.processing_status = ProcessingStatus.PROCESSED
+                    event.processing_status = (
+                        ProcessingStatus.FAILED
+                        if event_id in missing
+                        else ProcessingStatus.PROCESSED
+                    )
             state = await session.get(WhatsAppSessionState, session_id)
-            if state is not None:
+            if state is not None and not missing:
                 state.last_processed_event_at = effective_at
             session.add(
                 AuditLog(
                     actor="whatsapp_service",
                     action="flush_conversation_buffer",
                     target=str(stored_buffer.id),
-                    result="processed",
-                    redacted_metadata={"event_count": len(events)},
+                    result="partial_media" if missing else "processed",
+                    redacted_metadata={
+                        "event_count": len(events),
+                        "unread_attachments": len(missing),
+                    },
                 )
             )
             await session.commit()
-        return True
+        return not missing
 
     async def _resolve_conversation_display_name(self, conversation: WhatsAppConversation) -> None:
         if conversation.display_name or self._read_client is None:
@@ -625,13 +665,34 @@ class WhatsAppService:
         events: Sequence[Event],
         *,
         batch_key: str,
+        buffer_id: uuid.UUID,
         urgent: bool = False,
-    ) -> IntakeResult:
+    ) -> set[uuid.UUID]:
+        missing: set[uuid.UUID] = set()
         lines: list[str] = []
         force_confirmation = False
         for event in events:
             content = event.content_text or ""
-            media_text = await self._extract_event_media(session_id, event)
+            try:
+                media_text = await self._extract_event_media(session_id, event)
+            except httpx.HTTPError:
+                # Keep normal retries. On the last attempt salvage text only, without
+                # treating an unread attachment as a successfully processed message.
+                async with self._session_factory() as session:
+                    attempts = await session.scalar(
+                        select(func.count())
+                        .select_from(AuditLog)
+                        .where(
+                            AuditLog.target == str(buffer_id),
+                            AuditLog.action == "flush_conversation_buffer",
+                            AuditLog.result == "retry_scheduled",
+                        )
+                    )
+                if (attempts or 0) < len(BUFFER_DELAYS):
+                    raise
+                missing.add(event.id)
+                force_confirmation = True
+                media_text = None
             if media_text:
                 content = f"{content}\n{media_text}".strip()
             payload_data = event.payload_json.get("data")
@@ -659,7 +720,7 @@ class WhatsAppService:
             local_time = event.occurred_at.astimezone(self._timezone).strftime("%d.%m %H:%M")
             lines.append(f"[{local_time}] {label}: {content}\n[{policy_note}]")
         if not lines:
-            return IntakeResult(event_id=str(events[-1].id), created=False)
+            return missing
 
         last_event = events[-1]
         normalized = NormalizedEvent(
@@ -681,6 +742,7 @@ class WhatsAppService:
             payload_json={
                 "whatsapp_source_event_ids": [str(event.id) for event in events],
                 "force_confirmation": force_confirmation,
+                "unread_attachments": len(missing),
                 "conversation_type": conversation.chat_type.value,
                 "conversation_display_name": conversation.display_name,
                 "urgent_bypass": urgent,
@@ -696,7 +758,7 @@ class WhatsAppService:
                 batch = await session.get(Event, uuid.UUID(result.event_id))
                 if batch is None or batch.processing_status != ProcessingStatus.PROCESSED:
                     raise RuntimeError("Previous batch did not finish")
-        return result
+        return missing
 
     async def _extract_event_media(self, session_id: str, event: Event) -> str | None:
         media_payload = event.payload_json.get("data", {}).get("media")

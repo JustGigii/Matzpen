@@ -2106,12 +2106,14 @@ class TelegramRuntime:
                 .where(ApprovalRequest.status == ApprovalStatus.PENDING)
             )
         state = "מושהה" if self._control.paused else "פעיל"
+        whatsapp = getattr(self, "_whatsapp_service", None)
+        queue = "\n" + await whatsapp.queue_status_text() if whatsapp is not None else ""
         return (
             "🤖 מצב הסוכן\n━━━━━━━━━━━━\n"
             f"🟢 מצב: {state}\n"
             f"☑️ משימות: {tasks}\n"
             f"📌 התחייבויות: {commitments}\n"
-            f"✋ בקשות ממתינות: {approvals}"
+            f"✋ בקשות ממתינות: {approvals}{queue}"
         )
 
     @staticmethod
@@ -2381,6 +2383,8 @@ class TelegramRuntime:
             summary = summary.strip() if isinstance(summary, str) and summary.strip() else "בקשה"
             lines = [heading, f"{index}. {summary}"]
             keyboard: list[list[InlineKeyboardButton]] = []
+            if approval.action_payload.get("partial_media"):
+                lines.append("⚠️ קובץ לא נקרא. בדוק את ההצעה לפני אישור.")
             if approval.action_type == HOUSEHOLD_ACTION:
                 keyboard = self._household_buttons(approval.id)
             elif approval.action_type == "confirm_memory_fact":
