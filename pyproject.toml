@@ -50,6 +50,7 @@ ignore = ["S101"]
 "tests/**/*.py" = ["S105", "S106"]
 "src/personal_agent/integrations/telegram/runtime.py" = ["RUF001"]
 "src/personal_agent/services/whatsapp.py" = ["RUF001"]
+"src/personal_agent/services/household.py" = ["RUF001"]
 
 [tool.mypy]
 python_version = "3.12"

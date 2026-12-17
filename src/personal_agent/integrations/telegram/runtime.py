@@ -32,6 +32,7 @@ from telegram.ext import (
 
 from personal_agent.core.time import utc_now
 from personal_agent.domain.enums import (
+    ActionClass,
     ApprovalStatus,
     CommitmentStatus,
     EventDirection,
@@ -67,6 +68,13 @@ from personal_agent.integrations.telegram.presentation import (
     timetable_card,
 )
 from personal_agent.services.control import AgentControl
+from personal_agent.services.household import (
+    HOUSEHOLD_ACTION,
+    HouseholdPlan,
+    normalize_spoken_clock,
+    parse_household,
+    resolve_household,
+)
 from personal_agent.services.media import (
     GEMINI_MEDIA_MIME_TYPES,
     MediaAttachment,
@@ -91,6 +99,7 @@ SpokenIntent = Literal[
     "urgent",
     "home",
     "shopping",
+    "routines",
     "groups",
     "memory",
     "calendar",
@@ -299,6 +308,7 @@ def classify_spoken_intent(text: str) -> SpokenIntent | None:
             "home",
             ("בית", "בבית", "משימות לבית", "מה יש בבית", "מה צריך לעשות בבית", "מה יש לי בבית"),
         ),
+        ("routines", ("שגרות", "מטלות קבועות", "תזכורות קבועות", "תזכורות חוזרות")),
         ("shopping", ("קניות", "רשימת קניות", "מה לקנות", "מה צריך לקנות", "מה חסר לקנות")),
         ("tomorrow", ("מחר", "מה יש מחר", "מה יש לי מחר", "מה מתוכנן למחר")),
         ("week", ("השבוע", "מה יש השבוע", "מה יש לי השבוע", "מה יש השובע", "מה שי לי השבוע")),
@@ -1121,7 +1131,14 @@ class TelegramRuntime:
         tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         start, end = now, now + timedelta(days=7)
         heading = "כל המשימות וההתחייבויות הפתוחות"
-        if view in {"home", "shopping"}:
+        if view == "routines":
+            heading = "תזכורות חוזרות"
+            items = [
+                item
+                for item in items
+                if isinstance(item, Task) and (item.dedupe_key or "").startswith("routine:")
+            ]
+        elif view in {"home", "shopping"}:
             heading = "קניות" if view == "shopping" else "משימות לבית"
             keywords = r"לקנות|לרכוש|קניות|בסופר|לסופר|מכולת|מצרכים"
             if view == "home":
@@ -1132,7 +1149,12 @@ class TelegramRuntime:
             items = [
                 item
                 for item in items
-                if re.search(
+                if (
+                    view == "home"
+                    and isinstance(item, Task)
+                    and (item.dedupe_key or "").startswith("home:")
+                )
+                or re.search(
                     rf"\b(?:{keywords})\b", item.title if isinstance(item, Task) else item.summary
                 )
             ]
@@ -1154,12 +1176,17 @@ class TelegramRuntime:
         for index, item in enumerate(items, 1):
             title = item.title if isinstance(item, Task) else item.summary
             kind = "משימה" if isinstance(item, Task) else "התחייבות"
+            if isinstance(item, Task) and (item.dedupe_key or "").startswith("routine:"):
+                kind = "🔁 תזכורת חוזרת"
             date = (
                 item.due_at.astimezone(self._timezone).strftime("%d.%m.%Y בשעה %H:%M")
                 if item.due_at
                 else "ללא מועד — צריך לקבוע תאריך"
             )
-            lines.append(f"{index}. {kind}: {title}\n   🕓 {date}")
+            if view in {"home", "shopping"} and not item.due_at:
+                lines.append(f"{index}. {title}")
+            else:
+                lines.append(f"{index}. {kind}: {title}\n   🕓 {date}")
             row = [
                 InlineKeyboardButton(f"✅ {index}", callback_data=f"done:{item.id}"),
                 InlineKeyboardButton(f"🗑️ {index}", callback_data=f"drop:{item.id}"),
@@ -1172,7 +1199,12 @@ class TelegramRuntime:
             rows.append(row)
         lines.append("אפשר לכתוב „סיימתי את 1”." if items else "✨ אין פריטים פתוחים.")
         calendar = getattr(self, "_calendar_service", None)
-        if view in {"home", "shopping", "urgent"}:
+        if view == "routines":
+            lines.append("ביטול עוצר את הסדרה.\nלדוגמה, ״כל יום ראשון ב־19:00 להשקות עציצים״")
+        elif view in {"home", "shopping"}:
+            lines.append("להוספה כתוב ״קניות: חלב, לחם״ או ״בית: להחליף נורה״.")
+            lines.append("אפשר לסמן קנייה במילים ״קניתי חלב״.")
+        elif view == "urgent":
             lines.append("לכל הפריטים כתוב ״הכל״.")
         elif calendar is None:
             lines.append("📅 היומן אינו מחובר. מוצגים פריטים מהעוזר בלבד.")
@@ -1369,6 +1401,28 @@ class TelegramRuntime:
             await query.answer("פעולה לא תקינה", show_alert=True)
             return
         handled = False
+        if action in {"houseyes", "houseno"}:
+            chat = update.effective_chat
+            user = update.effective_user
+            if chat is None or user is None or self._control.paused:
+                await query.answer("הפעולה לא זמינה כרגע.", show_alert=True)
+                return
+            async with self._session_factory() as session:
+                outcome = await resolve_household(
+                    session,
+                    target_id,
+                    str(chat.id),
+                    str(user.id),
+                    action == "houseyes",
+                    utc_now(),
+                    self._timezone,
+                )
+            if outcome is None:
+                await query.answer("הבקשה אינה זמינה או כבר טופלה.", show_alert=True)
+                return
+            await query.answer()
+            await self._replace_current_callback_card(query, outcome)
+            return
         if action in {"bulkdone", "bulkkeep"}:
             async with self._session_factory() as session:
                 snapshot = await session.get(Event, target_id)
@@ -1596,9 +1650,7 @@ class TelegramRuntime:
         }
         current_message_id = getattr(query.message, "message_id", None)
         current_text = getattr(query.message, "text", "") or ""
-        is_compact_dashboard = current_text.startswith(
-            ("☑️ המשימות הפתוחות", "📋 ההתחייבויות הפתוחות")
-        )
+        is_compact_dashboard = current_text.startswith(("☑️ המשימות הפתוחות", "📋 "))
         if current_message_id is not None and not is_compact_dashboard:
             message_ids.add(str(current_message_id))
         elif is_compact_dashboard:
@@ -2012,41 +2064,7 @@ class TelegramRuntime:
             return selected
 
         text = re.sub(r"^(?:(היום|מחר|מחרתיים) )?(?:בשעה |ב[-־]?\s*)", r"\1 ", text).strip()
-        spoken = re.fullmatch(
-            r"(?:(היום|מחר|מחרתיים) )?(.+?)( וחצי| ורבע)? (בבוקר|בצהריים|אחר הצהריים|בערב|בלילה)",
-            text,
-        )
-        if spoken:
-            day, number, fraction, period = spoken.groups()
-            names = (
-                "אחת",
-                "שתיים",
-                "שלוש",
-                "ארבע",
-                "חמש",
-                "שש",
-                "שבע",
-                "שמונה",
-                "תשע",
-                "עשר",
-                "אחת עשרה",
-                "שתים עשרה",
-            )
-            number = {"שתים": "שתיים", "שתיים עשרה": "שתים עשרה"}.get(number, number)
-            if number in names:
-                hour = names.index(number) + 1
-            elif re.fullmatch(r"[1-9]|1[0-2]", number):
-                hour = int(number)
-            else:
-                raise ValueError("Unrecognized hour")
-            if period in {"בצהריים", "אחר הצהריים", "בערב"}:
-                hour = hour % 12 + 12
-            elif period == "בלילה":
-                hour = 0 if hour == 12 else hour + 12 if hour >= 6 else hour
-            elif hour == 12:
-                raise ValueError("Ambiguous noon or midnight")
-            minute = {" וחצי": 30, " ורבע": 15}.get(fraction or "", 0)
-            text = f"{day or ''} {hour:02}:{minute:02}".strip()
+        text = normalize_spoken_clock(text)
         clock = re.fullmatch(
             r"(?:(?P<day_word>היום|מחר|מחרתיים)\s+)?(?P<hour>\d{1,2})[:.](?P<minute>\d{2})",
             text,
@@ -2102,7 +2120,7 @@ class TelegramRuntime:
             [
                 ["היום", "מחר", "השבוע"],
                 ["בית", "קניות", "מה הכי דחוף"],
-                ["אישורים", "הבהרות", "הכל"],
+                ["אישורים", "הבהרות", "שגרות", "הכל"],
             ],
             resize_keyboard=True,
             one_time_keyboard=True,
@@ -2115,16 +2133,142 @@ class TelegramRuntime:
             "• היום · מחר · השבוע · מה הכי דחוף\n"
             "• בית · קניות · משימות · הכל\n"
             "• אישורים · הבהרות · זיכרון\n\n"
-            "אפשר לכתוב ״תזכיר לי לקנות חלב מחר בשמונה בבוקר״.\n"
+            "״קניות: חלב, לחם וביצים״\n"
+            "״בית: להחליף נורה, לנקות פילטר״\n"
+            "״כל יום ראשון ב־19:00 להשקות עציצים״\n"
+            "״כל יום ב־10:00 להגיש טופס עד שאסיים״\n"
             "אחרי רשימה אפשר לכתוב ״סיימתי את 2״.\n\n"
             "קבוצות /groups · מצב /status · מדריך טכני /ci_cd"
         )
+
+    @staticmethod
+    def _household_buttons(approval_id: uuid.UUID) -> list[list[InlineKeyboardButton]]:
+        return [
+            [
+                InlineKeyboardButton("✅ שמור", callback_data=f"houseyes:{approval_id}"),
+                InlineKeyboardButton("ביטול", callback_data=f"houseno:{approval_id}"),
+            ]
+        ]
+
+    _ROUTINE_QUESTION = "באיזו שעה להזכיר לך?\nלדוגמה, בשבע בערב או 19:00.\n\n"
+
+    async def _routine_time_reply(self, update: Update, content: str) -> bool:
+        message = update.message
+        prompt = getattr(message, "reply_to_message", None)
+        original = getattr(prompt, "text", None) or ""
+        if not original.startswith(self._ROUTINE_QUESTION) or message is None:
+            return False
+        if getattr(getattr(prompt, "from_user", None), "id", None) != self._application.bot.id:
+            return False
+        plan = parse_household(
+            original.removeprefix(self._ROUTINE_QUESTION), allow_missing_clock=True
+        )
+        if not plan or plan.kind != "routine" or plan.clock is not None:
+            return False
+        if content.strip() in {"ביטול", "בטל", "עזוב", "לא משנה"}:
+            await message.reply_text("לא שמרתי תזכורת.")
+            return True
+        clock = normalize_spoken_clock(" ".join(content.strip(" .!").split()))
+        match = re.fullmatch(r"(?:בשעה |ב[-־]? ?)?([01]?\d|2[0-3]):([0-5]\d)", clock)
+        if not match:
+            await message.reply_text(original, reply_markup=ForceReply(selective=True))
+            return True
+        plan.clock = time(int(match[1]), int(match[2]))
+        await self._offer_household(update, plan)
+        return True
+
+    async def _offer_household(
+        self, update: Update, plan: HouseholdPlan, content: str = ""
+    ) -> None:
+        message, chat, user = update.message, update.effective_chat, update.effective_user
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        if message is None or chat is None or user is None:
+            return
+        if self._control.paused:
+            await message.reply_text("הסוכן מושהה. אפשר להמשיך עם /resume.")
+            return
+        if plan.kind == "routine" and plan.clock is None:
+            await message.reply_text(
+                self._ROUTINE_QUESTION + content, reply_markup=ForceReply(selective=True)
+            )
+            return
+        now = utc_now()
+        key = f"household:{chat.id}:{message.message_id}"
+        preview = plan.preview(now, self._timezone)
+        async with self._session_factory() as session:
+            if await session.scalar(
+                select(ApprovalRequest.id).where(ApprovalRequest.dedupe_key == key)
+            ):
+                return
+            approval = ApprovalRequest(
+                action_type=HOUSEHOLD_ACTION,
+                action_payload={
+                    "chat": str(chat.id),
+                    "actor": str(user.id),
+                    "plan": plan.model_dump(mode="json"),
+                    "item": {"summary": preview},
+                    "first_due": plan.next_time(now, self._timezone).isoformat()
+                    if plan.clock
+                    else None,
+                },
+                risk_class=ActionClass.INTERNAL_REVERSIBLE.value,
+                status=ApprovalStatus.PENDING,
+                expires_at=now + timedelta(hours=24),
+                dedupe_key=key,
+            )
+            session.add(approval)
+            await session.commit()
+        await message.reply_text(
+            preview, reply_markup=InlineKeyboardMarkup(self._household_buttons(approval.id))
+        )
+
+    async def _handle_purchase(self, update: Update, name: str) -> None:
+        if not self._authorized(update):
+            await self._deny(update)
+            return
+        message = update.message
+        if message is None or self._reminder_service is None:
+            return
+        if self._control.paused:
+            await message.reply_text("הסוכן מושהה. אפשר להמשיך עם /resume.")
+            return
+        async with self._session_factory() as session:
+            matches = list(
+                await session.scalars(
+                    select(Task).where(
+                        Task.status == TaskStatus.PENDING, Task.title == "לקנות " + name
+                    )
+                )
+            )
+        if len(matches) != 1 or (matches[0].dedupe_key or "").startswith("routine:"):
+            await message.reply_text("אין התאמה יחידה. בחר פריט ברשימת הקניות.")
+            await self._render_open_overview(update, "shopping")
+            return
+        if await self._reminder_service.mark_done(matches[0].id):
+            await message.reply_text(f"✅ נקנה · {name}")
+        else:
+            await message.reply_text("הפריט כבר טופל.")
 
     async def _handle_spoken_request(self, update: Update, text: str | None = None) -> bool:
         message = update.message
         content = text or (message.text if message is not None else None)
         if message is None or not content:
             return False
+        # Someone else's forwarded words are context, never a direct command.
+        if getattr(message, "forward_origin", None) is not None:
+            return False
+        if await self._routine_time_reply(update, content):
+            return True
+        plan = parse_household(content, allow_missing_clock=True)
+        if plan:
+            await self._offer_household(update, plan, content)
+            return True
+        bought = re.fullmatch(r"קניתי (?:את )?([^?!\n]{1,100})", content.strip().rstrip(".!"))
+        if bought:
+            await self._handle_purchase(update, bought[1].strip())
+            return True
         if is_ci_cd_document_request(content):
             if not self._authorized(update):
                 await self._deny(update)
@@ -2170,7 +2314,7 @@ class TelegramRuntime:
         if intent == "memory":
             await self._render_memory(update)
             return True
-        if intent in {"overview", "home", "shopping", "tomorrow", "week", "urgent"}:
+        if intent in {"overview", "home", "shopping", "routines", "tomorrow", "week", "urgent"}:
             await self._render_open_overview(update, intent)
             return True
         if intent in {"pending_approvals", "pending_clarifications"}:
@@ -2213,6 +2357,15 @@ class TelegramRuntime:
             approval
             for approval in approvals
             if (approval.action_type in PENDING_CLARIFICATION_ACTIONS) == clarifications
+            and (
+                approval.action_type != HOUSEHOLD_ACTION
+                or (
+                    update.effective_user is not None
+                    and update.effective_chat is not None
+                    and approval.action_payload.get("chat") == str(update.effective_chat.id)
+                    and approval.action_payload.get("actor") == str(update.effective_user.id)
+                )
+            )
         ]
         heading = "🤔 ממתינות להבהרה" if clarifications else "✋ ממתינות לאישור"
         if not selected:
@@ -2228,7 +2381,9 @@ class TelegramRuntime:
             summary = summary.strip() if isinstance(summary, str) and summary.strip() else "בקשה"
             lines = [heading, f"{index}. {summary}"]
             keyboard: list[list[InlineKeyboardButton]] = []
-            if approval.action_type == "confirm_memory_fact":
+            if approval.action_type == HOUSEHOLD_ACTION:
+                keyboard = self._household_buttons(approval.id)
+            elif approval.action_type == "confirm_memory_fact":
                 memory_id = approval.action_payload.get("memory_fact_id")
                 if isinstance(memory_id, str):
                     async with self._session_factory() as session:

@@ -28,6 +28,7 @@ from personal_agent.domain.schemas import CommitmentExtraction, TimeProposalRequ
 from personal_agent.integrations.llm.base import LLMProvider
 from personal_agent.integrations.telegram.base import TelegramNotifier
 from personal_agent.integrations.telegram.presentation import friendly_local_datetime
+from personal_agent.services.household import add_occurrence, routine_for
 from personal_agent.services.lifecycle import (
     CLARIFICATION_ACTION,
     COMMITMENT_WORKFLOW_ACTION,
@@ -281,7 +282,9 @@ class ReminderService:
                     message_id = await self._notifier.reminder(
                         str(target_id),
                         summary,
-                        due_at or reminder.scheduled_for,
+                        reminder.scheduled_for
+                        if task and (task.dedupe_key or "").startswith("routine:")
+                        else due_at or reminder.scheduled_for,
                         str(reminder.id),
                     )
                 except Exception as exc:
@@ -312,7 +315,19 @@ class ReminderService:
                     continue
                 reminder.telegram_message_id = message_id
                 delivered += 1
-                if reminder.kind is ReminderKind.DUE and self._overdue_grace_minutes > 0:
+                routine = await routine_for(session, task) if task is not None else None
+                if routine and task is not None and reminder.kind != ReminderKind.BEFORE_DUE:
+                    _, plan = routine
+                    following = plan.next_time(effective_at, ZoneInfo(self._timezone))
+                    session.add(
+                        Reminder(
+                            task_id=task.id,
+                            kind=ReminderKind.DUE,
+                            scheduled_for=following,
+                            dedupe_key=f"repeat:{reminder.id}:{following.isoformat()}",
+                        )
+                    )
+                elif reminder.kind is ReminderKind.DUE and self._overdue_grace_minutes > 0:
                     follow_up_key = f"{reminder.dedupe_key}:unanswered-follow-up"
                     follow_up = await session.scalar(
                         select(Reminder).where(Reminder.dedupe_key == follow_up_key)
@@ -413,6 +428,19 @@ class ReminderService:
                 if task.status in {TaskStatus.DONE, TaskStatus.CANCELLED}:
                     return False
                 task.status = TaskStatus.DONE if done else TaskStatus.CANCELLED
+                routine = await routine_for(session, task) if done else None
+                if routine and not routine[1].until_done:
+                    approval, plan = routine
+                    following = plan.next_time(
+                        max(effective_at, task.due_at or effective_at), ZoneInfo(self._timezone)
+                    )
+                    await add_occurrence(
+                        session,
+                        approval,
+                        task.title,
+                        f"routine:{approval.id}:{following.isoformat()}",
+                        following,
+                    )
             reminders = list(
                 (
                     await session.scalars(
@@ -512,7 +540,7 @@ class ReminderService:
                     if active_reminder.status is ReminderStatus.SENT
                     else ReminderStatus.CANCELLED
                 )
-            replacement_key = f"{reminder.dedupe_key}:snooze:{proposal.proposed_at.isoformat()}"
+            replacement_key = f"{reminder.id}:snooze:{proposal.proposed_at.isoformat()}"
             existing = await session.scalar(
                 select(Reminder).where(Reminder.dedupe_key == replacement_key)
             )
@@ -586,7 +614,7 @@ class ReminderService:
                     if active_reminder.status is ReminderStatus.SENT
                     else ReminderStatus.CANCELLED
                 )
-            dedupe_key = f"{reminder.dedupe_key}:quick:{minutes}"
+            dedupe_key = f"{reminder.id}:quick:{minutes}"
             existing = await session.scalar(
                 select(Reminder).where(Reminder.dedupe_key == dedupe_key)
             )
@@ -663,11 +691,17 @@ class ReminderService:
                 assert task is not None
                 task.due_at = due_at
                 dedupe_key = task.dedupe_key or f"task:{task.id}"
-            version = due_at.isoformat()
+            version = uuid.uuid4().hex
             for lead, kind in (
                 (self._default_reminder_lead_minutes, ReminderKind.BEFORE_DUE),
                 (0, ReminderKind.DUE),
             ):
+                if (
+                    task
+                    and (task.dedupe_key or "").startswith("routine:")
+                    and kind == ReminderKind.BEFORE_DUE
+                ):
+                    continue
                 session.add(
                     Reminder(
                         commitment_id=commitment.id if commitment is not None else None,
